@@ -11,7 +11,7 @@ import { VoiceStore } from './store.js';
 import type { VoiceStatusSnapshot } from './types.js';
 import { VoiceSessionController } from './voice-session.js';
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',

@@ -1,14 +1,17 @@
 /**
- * DSH 自由语音通话 浏览器半侧控制面板（dsh-free-voice）
- * 挂载位置：
- *   - sidebar.panellist（左侧导航栏「自由语音」）
- *   - main（主工作区完整通话台）
- *   - plugins.bundle.config（「插件 → 已安装 → dsh-free-voice」设置页）
+ * DSH 自由语音通话 浏览器半侧控制面板（dsh-free-voice v0.2.0）
  *
- * 特性：
- *   - 免按键自由连续对话（Energy VAD + 350ms 前置缓冲，说完停顿自动发送）
- *   - 开口打断（Barge-in）：AI 思考/朗读时持续开口说话即刻停播、取消任务并重新聆听
- *   - 逐句流水线 TTS 播放（预取下一句），断网自动回退浏览器 speechSynthesis
+ * 挂载位置：
+ *   1. conversation.input.right  — 普通对话输入框右下角「声波按钮」
+ *   2. conversation.input.dock   — 普通对话输入框上方紧凑流式通话浮条
+ *   3. sidebar.panellist         — 左侧导航栏「自由语音」
+ *   4. main                      — 独立语音通话与设置工作台
+ *   5. plugins.bundle.config     — 「插件 → 已安装 → dsh-free-voice」设置页
+ *
+ * 核心体验（ChatGPT / Hermes 风格）：
+ *   - 直接在当前聊天框里免按键连续通话，语音和打字随时混用
+ *   - 订阅 DSH assistant/live-chunk，边出字边逐句预取朗读（跳过代码块与思考块）
+ *   - 开口打断（Barge-in）：AI 思考/朗读时持续开口说话即刻停播、取消当前回合并重新聆听
  */
 window.__ModuleLoader__.load({
   id: "dsh-free-voice",
@@ -35,8 +38,8 @@ window.__ModuleLoader__.load({
       idle: { label: "未开始通话", sub: "点击下方按钮，像打电话一样直接和 DSH 聊" },
       listening: { label: "正在聆听", sub: "请直接开口说话，停顿后会自动发送" },
       recognizing: { label: "本地识别中", sub: "SenseVoice 离线转写中（0 费用 / 0 显存）" },
-      thinking: { label: "DSH 思考中", sub: "正在生成口语化回复，随时开口可打断" },
-      speaking: { label: "正在回答", sub: "自然朗读中，直接开口说话即可打断" },
+      thinking: { label: "DSH 思考中", sub: "正在生成回复，边出字边朗读，随时开口可打断" },
+      speaking: { label: "正在朗读", sub: "流式播报中，直接开口说话即可打断" },
     };
 
     var FALLBACK_VOICES = [
@@ -50,6 +53,7 @@ window.__ModuleLoader__.load({
     ];
 
     var SCOPED_CSS = [
+      /* —— 独立工作台 —— */
       ".dfv-root{--dfv-bg:#0d0e11;--dfv-surface:#131418;--dfv-card:#181a20;--dfv-line:rgba(255,255,255,.08);--dfv-line-strong:rgba(255,255,255,.15);--dfv-text:#f3f4f6;--dfv-sec:#9ca3af;--dfv-muted:#6b7280;--dfv-ok:#10b981;--dfv-warn:#f59e0b;--dfv-danger:#ef4444;--dfv-accent:#38bdf8;--dfv-indigo:#818cf8;color-scheme:dark;min-height:100%;background:var(--dfv-bg);color:var(--dfv-text);font:400 14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;overflow-y:auto;}",
       ".dfv-root,.dfv-root *,.dfv-root *::before,.dfv-root *::after{box-sizing:border-box;}",
       ".dfv-shell{max-width:1120px;margin:0 auto;padding:24px 28px 44px;display:grid;gap:18px;}",
@@ -90,6 +94,7 @@ window.__ModuleLoader__.load({
       ".dfv-banner.bad{border-color:rgba(239,68,68,.38);background:rgba(239,68,68,.1);color:#fca5a5;}",
       ".dfv-banner.warn{border-color:rgba(245,158,11,.38);background:rgba(245,158,11,.1);color:#fcd34d;}",
       ".dfv-banner.ok{border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1);color:#6ee7b7;}",
+      ".dfv-banner.info{border-color:rgba(56,189,248,.32);background:rgba(56,189,248,.09);color:#bae6fd;}",
       ".dfv-sec-title{margin:0 0 12px;font-size:14.5px;font-weight:650;display:flex;align-items:center;justify-content:space-between;gap:8px;}",
       ".dfv-transcript{max-height:360px;min-height:190px;overflow-y:auto;display:grid;gap:10px;padding-right:4px;}",
       ".dfv-msg{padding:10px 13px;border-radius:12px;font-size:13.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;}",
@@ -108,6 +113,32 @@ window.__ModuleLoader__.load({
       ".dfv-toggle-desc{font-size:11.5px;color:var(--dfv-muted);}",
       ".dfv-hint{font-size:11.5px;color:var(--dfv-muted);line-height:1.45;}",
       ".dfv-row-inline{display:flex;gap:8px;align-items:center;}",
+      /* —— 对话输入框内嵌声波按钮 —— */
+      ".dfv-inline-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;border-radius:999px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.04);color:#e5e7eb;cursor:pointer;transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .2s ease;flex-shrink:0;}",
+      ".dfv-inline-btn:hover{background:rgba(56,189,248,.14);border-color:rgba(56,189,248,.45);color:#7dd3fc;}",
+      ".dfv-inline-btn.active{background:rgba(16,185,129,.2);border-color:rgba(52,211,153,.7);color:#6ee7b7;box-shadow:0 0 12px rgba(16,185,129,.42);animation:dfvPulse 1.8s ease-in-out infinite;}",
+      ".dfv-inline-btn.speaking{background:rgba(56,189,248,.22);border-color:rgba(56,189,248,.75);color:#7dd3fc;box-shadow:0 0 14px rgba(56,189,248,.45);}",
+      "@keyframes dfvPulse{0%,100%{box-shadow:0 0 8px rgba(16,185,129,.35);}50%{box-shadow:0 0 16px rgba(16,185,129,.65);}}",
+      /* —— 对话输入框上方紧凑通话浮条 —— */
+      ".dfv-dock{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;padding:8px 12px;margin:0 0 8px;border-radius:12px;border:1px solid rgba(56,189,248,.24);background:rgba(19,20,24,.94);color:#f3f4f6;font:400 12.5px/1.4 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.28);backdrop-filter:blur(8px);}",
+      ".dfv-dock,.dfv-dock *{box-sizing:border-box;}",
+      ".dfv-dock.error{border-color:rgba(239,68,68,.4);background:rgba(40,16,18,.92);}",
+      ".dfv-dock-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 220px;}",
+      ".dfv-bars{display:inline-flex;align-items:center;gap:2px;height:18px;flex-shrink:0;}",
+      ".dfv-bar{width:3px;border-radius:999px;background:#34d399;transition:height .08s linear,background .2s ease;}",
+      ".dfv-dock.speaking .dfv-bar{background:#38bdf8;}",
+      ".dfv-dock.thinking .dfv-bar{background:#a78bfa;}",
+      ".dfv-dock.recognizing .dfv-bar{background:#fbbf24;}",
+      ".dfv-dock.muted .dfv-bar{background:#6b7280;}",
+      ".dfv-dock-text{min-width:0;display:flex;flex-direction:column;gap:1px;}",
+      ".dfv-dock-phase{font-size:12px;font-weight:650;color:#f3f4f6;display:flex;align-items:center;gap:6px;white-space:nowrap;}",
+      ".dfv-dock-sub{font-size:11.5px;color:#9ca3af;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:440px;}",
+      ".dfv-dock-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}",
+      ".dfv-dock-select{height:26px;border-radius:7px;border:1px solid rgba(255,255,255,.14);background:#0d0e11;color:#e5e7eb;font-size:11.5px;padding:0 6px;max-width:110px;}",
+      ".dfv-dock-btn{display:inline-flex;align-items:center;justify-content:center;height:26px;padding:0 10px;border-radius:999px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);color:#f3f4f6;font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;}",
+      ".dfv-dock-btn:hover{background:rgba(255,255,255,.12);}",
+      ".dfv-dock-btn.warn{border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.15);color:#fcd34d;}",
+      ".dfv-dock-btn.danger{border-color:rgba(239,68,68,.45);background:rgba(239,68,68,.18);color:#fca5a5;}",
       "@media(max-width:920px){.dfv-grid{grid-template-columns:1fr;}}",
     ].join("\n");
 
@@ -138,6 +169,28 @@ window.__ModuleLoader__.load({
         h("path", { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" }),
         h("path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }),
         h("line", { x1: 12, y1: 19, x2: 12, y2: 22 })
+      );
+    }
+
+    function WaveIcon(props) {
+      var size = (props && props.size) || 17;
+      return h(
+        "svg",
+        {
+          width: size,
+          height: size,
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          strokeWidth: 2.2,
+          strokeLinecap: "round",
+          "aria-hidden": "true",
+        },
+        h("line", { x1: 4, y1: 10, x2: 4, y2: 14 }),
+        h("line", { x1: 8, y1: 6, x2: 8, y2: 18 }),
+        h("line", { x1: 12, y1: 3, x2: 12, y2: 21 }),
+        h("line", { x1: 16, y1: 7, x2: 16, y2: 17 }),
+        h("line", { x1: 20, y1: 10, x2: 20, y2: 14 })
       );
     }
 
@@ -221,6 +274,1031 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * 流式回复分句器：订阅 DSH session eventSource
+     * - 严格忽略历史消息（seq <= baseline）、reasoning 思考块与工具参数
+     * - 跳过 Markdown 代码围栏（```...```），只吐出适合口语朗读的句子
+     */
+    function StreamReplyFeed(onSentence, onTurnEnd) {
+      this.onSentence = onSentence;
+      this.onTurnEnd = onTurnEnd || function () {};
+      this.seen = {};
+      this.streamed = {};
+      this.pending = "";
+      this.baseline = -1;
+      this.fence = false;
+      this.turn = undefined;
+    }
+
+    StreamReplyFeed.prototype.reset = function (entries) {
+      this.seen = {};
+      this.streamed = {};
+      this.pending = "";
+      this.fence = false;
+      this.turn = undefined;
+      var maxSeq = -1;
+      if (Array.isArray(entries)) {
+        for (var i = 0; i < entries.length; i++) {
+          var seq = entries[i] && entries[i].event && typeof entries[i].event.seq === "number" ? entries[i].event.seq : -1;
+          if (seq > maxSeq) maxSeq = seq;
+        }
+      }
+      this.baseline = maxSeq;
+    };
+
+    StreamReplyFeed.prototype.accept = function (snapshot) {
+      if (!snapshot || !snapshot.change) return;
+      if (snapshot.change.kind === "prepend") return;
+      var entries = [];
+      if (snapshot.change.kind === "append") {
+        entries = Array.isArray(snapshot.change.entries) ? snapshot.change.entries : [];
+      } else if (snapshot.change.kind === "settle-assistant") {
+        entries = snapshot.change.entry ? [snapshot.change.entry] : [];
+      } else if (Array.isArray(snapshot.entries)) {
+        entries = snapshot.entries;
+      }
+
+      for (var i = 0; i < entries.length; i++) {
+        var ev = entries[i] && entries[i].event;
+        if (!ev || typeof ev.seq !== "number" || ev.seq <= this.baseline) continue;
+        var attemptId = ev.data && ev.data.attemptId !== undefined ? ev.data.attemptId : "";
+        var key = ev.type + ":" + ev.seq + ":" + attemptId;
+        if (this.seen[key]) continue;
+        this.seen[key] = true;
+
+        var evTurn = ev.data ? ev.data.turn : undefined;
+        if (ev.type === "turn/start" && this.turn === undefined && evTurn !== undefined) {
+          this.turn = evTurn;
+        }
+        if (this.turn === undefined || evTurn !== this.turn) continue;
+
+        var step = evTurn + ":" + (ev.data && ev.data.step !== undefined ? ev.data.step : 0);
+        if (ev.type === "assistant/live-chunk" && ev.data && ev.data.chunk && ev.data.chunk.type === "text-delta") {
+          var delta = ev.data.chunk.text;
+          if (typeof delta === "string" && delta.length > 0) {
+            this.streamed[step] = (this.streamed[step] || "") + delta;
+            this.append(delta);
+          }
+        } else if (ev.type === "assistant/message" && ev.surfaceOp === "append") {
+          var content = ev.data && ev.data.message ? ev.data.message.content : null;
+          var fullText = "";
+          if (typeof content === "string") {
+            fullText = content;
+          } else if (Array.isArray(content)) {
+            for (var b = 0; b < content.length; b++) {
+              var blk = content[b];
+              if (blk && blk.type === "text" && typeof blk.text === "string") {
+                fullText += blk.text;
+              }
+            }
+          }
+          var already = this.streamed[step] || "";
+          if (fullText.indexOf(already) === 0) {
+            var tail = fullText.slice(already.length);
+            if (tail) {
+              this.streamed[step] = fullText;
+              this.append(tail);
+            }
+          }
+          this.flush();
+        } else if (ev.type === "turn/end") {
+          this.flush();
+          // 允许下一轮（含用户直接打字触发的新回合）继续被朗读
+          if (ev.seq > this.baseline) this.baseline = ev.seq;
+          this.turn = undefined;
+          this.onTurnEnd();
+        }
+      }
+    };
+
+    StreamReplyFeed.prototype.append = function (text) {
+      this.pending += text;
+      var re = /[。！？!?；;\n]|\.(?:\s|$)/;
+      var match = re.exec(this.pending);
+      while (match) {
+        var at = match.index + match[0].length;
+        var part = this.pending.slice(0, at);
+        this.pending = this.pending.slice(at);
+        this.emit(part);
+        match = re.exec(this.pending);
+      }
+      if (this.pending.length > 140) {
+        var commaAt = this.pending.slice(0, 120).lastIndexOf("，");
+        var spaceAt = this.pending.slice(0, 120).lastIndexOf(" ");
+        var splitAt = commaAt > 24 ? commaAt + 1 : spaceAt > 30 ? spaceAt : 120;
+        this.emit(this.pending.slice(0, splitAt));
+        this.pending = this.pending.slice(splitAt);
+      }
+    };
+
+    StreamReplyFeed.prototype.flush = function () {
+      if (this.pending && this.pending.trim()) {
+        this.emit(this.pending);
+      }
+      this.pending = "";
+    };
+
+    StreamReplyFeed.prototype.emit = function (raw) {
+      var parts = raw.split("```");
+      var clean = "";
+      for (var i = 0; i < parts.length; i++) {
+        if (!this.fence) clean += parts[i];
+        if (i < parts.length - 1) this.fence = !this.fence;
+      }
+      clean = clean
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/https?:\/\/\S+/g, "")
+        .replace(/^[\s#>*-]+/gm, "")
+        .replace(/[`*_~]/g, "")
+        .trim();
+
+      while (clean.length > 120) {
+        var sp = clean.slice(0, 120).lastIndexOf(" ");
+        var at = sp > 40 ? sp : 120;
+        var seg = clean.slice(0, at).trim();
+        if (seg) this.onSentence(seg);
+        clean = clean.slice(at).trim();
+      }
+      if (clean) this.onSentence(clean);
+    };
+
+    /**
+     * 共享 TTS 播放工具（Edge MP3 优先，断网自动回退 browser speechSynthesis）
+     */
+    function fetchTtsBlob(sentence, voice, rate, signal) {
+      return fetch(API_BASE + "/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: sentence,
+          voice: voice,
+          rate: rate,
+        }),
+        signal: signal,
+      })
+        .then(function (res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          return res.blob();
+        })
+        .catch(function () {
+          return null;
+        });
+    }
+
+    function speakFallbackUtterance(text, shouldContinue) {
+      return new Promise(function (resolve) {
+        if (!shouldContinue() || typeof window === "undefined" || !window.speechSynthesis) {
+          resolve();
+          return;
+        }
+        try {
+          var utter = new SpeechSynthesisUtterance(text);
+          utter.lang = "zh-CN";
+          var voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+          var zh = voices.find(function (v) {
+            return v.lang && v.lang.toLowerCase().indexOf("zh") === 0;
+          });
+          if (zh) utter.voice = zh;
+          utter.onend = function () {
+            resolve();
+          };
+          utter.onerror = function () {
+            resolve();
+          };
+          window.speechSynthesis.speak(utter);
+        } catch (e) {
+          resolve();
+        }
+      });
+    }
+
+    /**
+     * 会话内自由语音控制器（绑定单个 DSH 对话 sessionId）
+     */
+    function InlineVoiceController(binding, conversation, onChange) {
+      this.binding = binding;
+      this.conversation = conversation;
+      this.onChange = onChange;
+      this.state = {
+        active: false,
+        phase: "idle",
+        muted: false,
+        level: 0,
+        transcript: "",
+        speakingText: "",
+        error: "",
+        voice: "zh-CN-XiaoxiaoNeural",
+        voices: FALLBACK_VOICES,
+        capturing: false,
+      };
+      this.config = {
+        voice: "zh-CN-XiaoxiaoNeural",
+        rate: "+0%",
+        silenceMs: 1200,
+        vadThreshold: 0.022,
+        bargeInEnabled: true,
+        language: "auto",
+      };
+      this.generation = 0;
+      this.queue = [];
+      this.prefetchMap = {};
+      this.pumping = false;
+      this.awaiting = false;
+      this.transcribing = false;
+      this.ownTurn = false;
+      this.streamRef = null;
+      this.audioCtx = null;
+      this.processor = null;
+      this.sourceNode = null;
+      this.currentAudio = null;
+      this.currentBlobUrl = null;
+      this.ttsAbort = null;
+      this.unsubEvents = null;
+      this.unsubSession = null;
+
+      // VAD 状态
+      this.preRoll = [];
+      this.speechChunks = [];
+      this.capturingSpeech = false;
+      this.startHits = 0;
+      this.bargeHits = 0;
+      this.lastLoudAt = 0;
+      this.speechStartedAt = 0;
+
+      var self = this;
+      this.feed = new StreamReplyFeed(
+        function (sentence) {
+          self.enqueueSentence(sentence);
+        },
+        function () {
+          self.awaiting = false;
+          self.ownTurn = false;
+          self.refreshPhase();
+        }
+      );
+    }
+
+    InlineVoiceController.prototype.patch = function (p) {
+      this.state = Object.assign({}, this.state, p);
+      this.onChange(this.state);
+    };
+
+    InlineVoiceController.prototype.refreshPhase = function () {
+      if (!this.state.active) {
+        this.patch({ phase: "idle" });
+        return;
+      }
+      var next = this.transcribing
+        ? "recognizing"
+        : this.pumping || this.queue.length > 0
+          ? "speaking"
+          : this.awaiting
+            ? "thinking"
+            : "listening";
+      if (this.state.phase !== next) {
+        this.patch({ phase: next });
+      }
+    };
+
+    InlineVoiceController.prototype.stopAudioOnly = function () {
+      if (this.ttsAbort) {
+        try {
+          this.ttsAbort.abort();
+        } catch (e) {}
+        this.ttsAbort = null;
+      }
+      if (this.currentAudio) {
+        try {
+          this.currentAudio.pause();
+          this.currentAudio.src = "";
+        } catch (e) {}
+        this.currentAudio = null;
+      }
+      if (this.currentBlobUrl) {
+        try {
+          URL.revokeObjectURL(this.currentBlobUrl);
+        } catch (e) {}
+        this.currentBlobUrl = null;
+      }
+      if (typeof window !== "undefined" && window.speechSynthesis) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (e) {}
+      }
+    };
+
+    InlineVoiceController.prototype.resetVad = function () {
+      this.speechChunks = [];
+      this.capturingSpeech = false;
+      this.startHits = 0;
+      this.bargeHits = 0;
+      this.lastLoudAt = 0;
+      this.speechStartedAt = 0;
+      if (this.state.capturing) this.patch({ capturing: false });
+    };
+
+    InlineVoiceController.prototype.teardownMic = function () {
+      if (this.processor) {
+        try {
+          this.processor.disconnect();
+          this.processor.onaudioprocess = null;
+        } catch (e) {}
+        this.processor = null;
+      }
+      if (this.sourceNode) {
+        try {
+          this.sourceNode.disconnect();
+        } catch (e) {}
+        this.sourceNode = null;
+      }
+      if (this.audioCtx) {
+        try {
+          this.audioCtx.close();
+        } catch (e) {}
+        this.audioCtx = null;
+      }
+      if (this.streamRef) {
+        try {
+          var tracks = this.streamRef.getTracks();
+          for (var i = 0; i < tracks.length; i++) tracks[i].stop();
+        } catch (e) {}
+        this.streamRef = null;
+      }
+    };
+
+    InlineVoiceController.prototype.enqueueSentence = function (sentence) {
+      if (!this.state.active) return;
+      var text = String(sentence || "").trim();
+      if (!text) return;
+      var item = { text: text, gen: this.generation };
+      // 提前发起 TTS 预取，做到第 i 句播放时第 i+1 句已下载好
+      var abortSignal = this.ttsAbort ? this.ttsAbort.signal : undefined;
+      item.blobPromise = fetchTtsBlob(text, this.config.voice, this.config.rate, abortSignal);
+      this.queue.push(item);
+      this.patch({ speakingText: text });
+      this.pumpQueue();
+    };
+
+    InlineVoiceController.prototype.playBlob = function (blob, gen) {
+      var self = this;
+      return new Promise(function (resolve) {
+        if (!blob || gen !== self.generation || !self.state.active) {
+          resolve(false);
+          return;
+        }
+        try {
+          var url = URL.createObjectURL(blob);
+          var audio = new Audio(url);
+          self.currentBlobUrl = url;
+          self.currentAudio = audio;
+          var done = function (ok) {
+            if (self.currentAudio === audio) self.currentAudio = null;
+            if (self.currentBlobUrl === url) self.currentBlobUrl = null;
+            try {
+              URL.revokeObjectURL(url);
+            } catch (e) {}
+            resolve(ok);
+          };
+          audio.onended = function () {
+            done(true);
+          };
+          audio.onerror = function () {
+            done(false);
+          };
+          var p = audio.play();
+          if (p && typeof p.catch === "function") {
+            p.catch(function () {
+              done(false);
+            });
+          }
+        } catch (e) {
+          resolve(false);
+        }
+      });
+    };
+
+    InlineVoiceController.prototype.pumpQueue = async function () {
+      if (this.pumping || !this.state.active) return;
+      this.pumping = true;
+      var myGen = this.generation;
+      this.patch({ phase: "speaking" });
+      try {
+        while (this.queue.length > 0 && this.state.active && myGen === this.generation) {
+          var item = this.queue.shift();
+          if (!item || item.gen !== myGen) continue;
+          this.patch({ speakingText: item.text });
+          var blob = await item.blobPromise;
+          if (!this.state.active || myGen !== this.generation) break;
+          if (blob && blob.size > 0) {
+            var ok = await this.playBlob(blob, myGen);
+            if (!ok && this.state.active && myGen === this.generation) {
+              await speakFallbackUtterance(item.text, () => this.state.active && myGen === this.generation);
+            }
+          } else {
+            await speakFallbackUtterance(item.text, () => this.state.active && myGen === this.generation);
+          }
+        }
+      } finally {
+        if (myGen === this.generation) {
+          this.pumping = false;
+          this.refreshPhase();
+          if (this.queue.length > 0 && this.state.active) {
+            this.pumpQueue();
+          }
+        }
+      }
+    };
+
+    InlineVoiceController.prototype.interrupt = function (keepSeedFrames) {
+      if (!this.state.active) return;
+      this.generation += 1;
+      this.stopAudioOnly();
+      if (typeof AbortController !== "undefined") {
+        this.ttsAbort = new AbortController();
+      }
+      this.queue = [];
+      this.pumping = false;
+      this.awaiting = false;
+      this.transcribing = false;
+      if (this.ownTurn && this.binding && this.binding.session && this.binding.session.getSnapshot().running) {
+        this.conversation.cancel().catch(function () {});
+      }
+      this.ownTurn = false;
+      if (this.binding && this.binding.eventSource) {
+        this.feed.reset(this.binding.eventSource.getSnapshot().entries);
+      }
+      this.bargeHits = 0;
+      if (keepSeedFrames && keepSeedFrames.length) {
+        this.capturingSpeech = true;
+        this.speechChunks = keepSeedFrames.slice();
+        this.speechStartedAt = Date.now();
+        this.lastLoudAt = Date.now();
+        this.patch({ phase: "listening", error: "", speakingText: "", capturing: true });
+      } else {
+        this.resetVad();
+        this.patch({ phase: "listening", error: "", speakingText: "" });
+      }
+    };
+
+    InlineVoiceController.prototype.finalizeUtterance = async function () {
+      if (!this.capturingSpeech || !this.state.active) return;
+      var chunks = this.speechChunks;
+      var inputRate = this.audioCtx ? this.audioCtx.sampleRate : 48000;
+      this.resetVad();
+
+      if (!chunks.length) {
+        this.refreshPhase();
+        return;
+      }
+      var merged = mergeFloat32Chunks(chunks);
+      if (merged.length / inputRate < MIN_UTTERANCE_SECONDS) {
+        this.refreshPhase();
+        return;
+      }
+
+      var wav = encodeWavPcm16(downsampleTo16k(merged, inputRate), TARGET_SAMPLE_RATE);
+      var myGen = this.generation;
+      this.transcribing = true;
+      this.patch({ phase: "recognizing", error: "" });
+
+      try {
+        var res = await fetch(
+          API_BASE + "/api/asr?language=" + encodeURIComponent(this.config.language || "auto"),
+          {
+            method: "POST",
+            headers: { "Content-Type": "audio/wav" },
+            body: wav,
+          }
+        );
+        var data = await res.json();
+        if (!this.state.active || myGen !== this.generation) return;
+        if (!res.ok || !data.ok) {
+          this.patch({ error: data.error || "语音识别失败" });
+          return;
+        }
+        var text = String(data.text || "").trim();
+        if (!text) return;
+        this.patch({ transcript: text, speakingText: "" });
+
+        // 直接走当前对话的原生 send(text)，记录留在本对话中
+        this.feed.reset(this.binding.eventSource.getSnapshot().entries);
+        this.ownTurn = true;
+        this.awaiting = true;
+        this.patch({ phase: "thinking" });
+        await this.conversation.send(text);
+      } catch (err) {
+        if (this.state.active && myGen === this.generation) {
+          this.ownTurn = false;
+          this.awaiting = false;
+          this.patch({ error: err && err.message ? err.message : String(err) });
+        }
+      } finally {
+        if (myGen === this.generation) {
+          this.transcribing = false;
+          this.refreshPhase();
+        }
+      }
+    };
+
+    InlineVoiceController.prototype.setMuted = function (muted) {
+      this.patch({ muted: Boolean(muted), level: 0 });
+      if (muted) this.resetVad();
+    };
+
+    InlineVoiceController.prototype.changeVoice = function (voiceId) {
+      this.config.voice = voiceId;
+      this.patch({ voice: voiceId });
+      fetch(API_BASE + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ voice: voiceId }),
+      }).catch(function () {});
+    };
+
+    InlineVoiceController.prototype.start = async function () {
+      if (this.state.active) return;
+      this.patch({ error: "" });
+
+      if (!this.binding || !this.conversation) {
+        this.patch({ error: "当前会话尚未就绪，请先发送一条消息或重开会话" });
+        return;
+      }
+
+      var snap;
+      try {
+        var r = await fetch(API_BASE + "/api/status");
+        snap = await r.json();
+      } catch (err) {
+        this.patch({ error: "无法连接本地自由语音服务（127.0.0.1:4321）" });
+        return;
+      }
+
+      if (snap && snap.config) {
+        this.config = Object.assign({}, this.config, snap.config);
+      }
+      if (snap && snap.voices && snap.voices.length) {
+        this.patch({ voices: snap.voices, voice: this.config.voice });
+      }
+      if (snap && snap.asrStatus && !snap.asrStatus.ready) {
+        this.patch({ error: snap.asrStatus.detail });
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        this.patch({ error: "当前环境不支持麦克风访问（getUserMedia）" });
+        return;
+      }
+
+      try {
+        var stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        this.streamRef = stream;
+
+        var AudioCtx = window.AudioContext || window.webkitAudioContext;
+        var audioCtx = new AudioCtx();
+        this.audioCtx = audioCtx;
+        var source = audioCtx.createMediaStreamSource(stream);
+        this.sourceNode = source;
+        var processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        this.processor = processor;
+        var silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+
+        if (typeof AbortController !== "undefined") {
+          this.ttsAbort = new AbortController();
+        }
+        this.generation += 1;
+        this.queue = [];
+        this.pumping = false;
+        this.awaiting = false;
+        this.transcribing = false;
+        this.ownTurn = false;
+        this.preRoll = [];
+        this.resetVad();
+
+        this.feed.reset(this.binding.eventSource.getSnapshot().entries);
+
+        var self = this;
+        this.unsubEvents = this.binding.eventSource.subscribe(function (evSnap) {
+          if (!self.state.active) return;
+          self.feed.accept(evSnap);
+        });
+        if (this.binding.session && typeof this.binding.session.subscribe === "function") {
+          this.unsubSession = this.binding.session.subscribe(function () {
+            if (self.binding.session.getSnapshot().removed) self.stop();
+          });
+        }
+
+        this.patch({
+          active: true,
+          phase: "listening",
+          muted: false,
+          transcript: "",
+          speakingText: "",
+          error: "",
+        });
+
+        processor.onaudioprocess = function (ev) {
+          if (!self.state.active) return;
+          var input = ev.inputBuffer.getChannelData(0);
+          var copy = new Float32Array(input.length);
+          copy.set(input);
+
+          if (self.state.muted) {
+            if (self.state.level !== 0) self.patch({ level: 0 });
+            return;
+          }
+
+          var rms = computeRms(copy);
+          var uiLevel = Math.min(1, rms * 14);
+          self.patch({ level: uiLevel });
+
+          var threshold = Number(self.config.vadThreshold) || 0.022;
+          var silenceMs = Number(self.config.silenceMs) || 1200;
+          var curPhase = self.state.phase;
+
+          // 开口打断：AI 正在思考或朗读时持续高于阈值立即中断
+          if (curPhase === "speaking" || curPhase === "thinking") {
+            if (!self.config.bargeInEnabled) {
+              self.bargeHits = 0;
+              return;
+            }
+            var bargeTh = Math.max(threshold * 1.85, 0.045);
+            if (rms >= bargeTh) {
+              self.bargeHits += 1;
+              self.preRoll.push(copy);
+              if (self.preRoll.length > BARGE_IN_FRAMES + 2) self.preRoll.shift();
+              if (self.bargeHits >= BARGE_IN_FRAMES) {
+                var seed = self.preRoll.slice();
+                self.preRoll = [];
+                self.interrupt(seed);
+              }
+            } else {
+              self.bargeHits = 0;
+            }
+            return;
+          }
+
+          if (curPhase !== "listening") return;
+
+          var now = Date.now();
+          if (!self.capturingSpeech) {
+            self.preRoll.push(copy);
+            if (self.preRoll.length > PRE_ROLL_MAX_FRAMES) self.preRoll.shift();
+            if (rms >= threshold) {
+              self.startHits += 1;
+              if (self.startHits >= SPEECH_START_FRAMES) {
+                self.capturingSpeech = true;
+                self.speechChunks = self.preRoll.slice();
+                self.preRoll = [];
+                self.speechStartedAt = now;
+                self.lastLoudAt = now;
+                self.startHits = 0;
+                self.patch({ capturing: true });
+              }
+            } else {
+              self.startHits = 0;
+            }
+          } else {
+            self.speechChunks.push(copy);
+            if (rms >= threshold * 0.72) self.lastLoudAt = now;
+            if (now - self.lastLoudAt >= silenceMs || (now - self.speechStartedAt) / 1000 >= MAX_UTTERANCE_SECONDS) {
+              self.finalizeUtterance();
+            }
+          }
+        };
+      } catch (err) {
+        this.teardownMic();
+        this.patch({
+          active: false,
+          phase: "idle",
+          error: "无法启动麦克风：" + (err && err.message ? err.message : String(err)),
+        });
+      }
+    };
+
+    InlineVoiceController.prototype.stop = function () {
+      this.generation += 1;
+      this.stopAudioOnly();
+      if (this.unsubEvents) {
+        try {
+          this.unsubEvents();
+        } catch (e) {}
+        this.unsubEvents = null;
+      }
+      if (this.unsubSession) {
+        try {
+          this.unsubSession();
+        } catch (e) {}
+        this.unsubSession = null;
+      }
+      this.teardownMic();
+      this.queue = [];
+      this.pumping = false;
+      this.awaiting = false;
+      this.transcribing = false;
+      this.ownTurn = false;
+      this.resetVad();
+      this.patch({
+        active: false,
+        phase: "idle",
+        level: 0,
+        muted: false,
+        speakingText: "",
+        capturing: false,
+      });
+    };
+
+    /**
+     * 共享给 conversation.input.right 与 conversation.input.dock 的视图状态对象
+     */
+    function InlineVoiceView(binding, conversation, onDispose) {
+      this.onDispose = onDispose;
+      this.listeners = [];
+      this.refs = 0;
+      this.disposed = false;
+      var self = this;
+      this.controller =
+        binding && conversation
+          ? new InlineVoiceController(binding, conversation, function (voiceState) {
+              self.emit(voiceState);
+            })
+          : null;
+      this.viewState = this.controller
+        ? this.controller.state
+        : {
+            active: false,
+            phase: "idle",
+            muted: false,
+            level: 0,
+            transcript: "",
+            speakingText: "",
+            error: "",
+            voice: "zh-CN-XiaoxiaoNeural",
+            voices: FALLBACK_VOICES,
+            capturing: false,
+          };
+    }
+
+    InlineVoiceView.prototype.snapshot = function () {
+      return this.viewState;
+    };
+
+    InlineVoiceView.prototype.subscribe = function (fn) {
+      var self = this;
+      this.listeners.push(fn);
+      return function () {
+        var idx = self.listeners.indexOf(fn);
+        if (idx >= 0) self.listeners.splice(idx, 1);
+      };
+    };
+
+    InlineVoiceView.prototype.emit = function (next) {
+      if (this.disposed) return;
+      this.viewState = next;
+      var list = this.listeners.slice();
+      for (var i = 0; i < list.length; i++) list[i]();
+    };
+
+    InlineVoiceView.prototype.retain = function () {
+      var self = this;
+      this.refs += 1;
+      return function () {
+        self.refs -= 1;
+        queueMicrotask(function () {
+          if (self.refs === 0) self.dispose();
+        });
+      };
+    };
+
+    InlineVoiceView.prototype.dispose = function () {
+      if (this.disposed) return;
+      this.disposed = true;
+      if (this.controller) this.controller.stop();
+      this.listeners = [];
+      if (this.onDispose) this.onDispose();
+    };
+
+    InlineVoiceView.prototype.toggle = function () {
+      if (!this.controller) {
+        this.emit(Object.assign({}, this.viewState, { error: "当前会话尚未就绪，请先打开或新建一个对话" }));
+        return;
+      }
+      if (this.viewState.active) this.controller.stop();
+      else this.controller.start();
+    };
+
+    InlineVoiceView.prototype.stop = function () {
+      if (this.controller) this.controller.stop();
+    };
+
+    InlineVoiceView.prototype.dismissError = function () {
+      if (this.controller) this.controller.patch({ error: "" });
+      else this.emit(Object.assign({}, this.viewState, { error: "" }));
+    };
+
+    function useInlineVoiceView(view) {
+      var _s = useState(function () {
+        return view ? view.snapshot() : null;
+      });
+      var snap = _s[0];
+      var setSnap = _s[1];
+
+      useEffect(
+        function () {
+          injectStyles();
+          if (!view) return;
+          var release = view.retain();
+          setSnap(view.snapshot());
+          var unsub = view.subscribe(function () {
+            setSnap(view.snapshot());
+          });
+          return function () {
+            unsub();
+            release();
+          };
+        },
+        [view]
+      );
+
+      return snap;
+    }
+
+    function InlineVoiceButton(props) {
+      var view = props && props.view;
+      var s = useInlineVoiceView(view);
+      var active = Boolean(s && s.active);
+      var phase = s ? s.phase : "idle";
+      var cls = "dfv-inline-btn" + (active ? (phase === "speaking" ? " speaking" : " active") : "");
+
+      return h(
+        "button",
+        {
+          type: "button",
+          className: cls,
+          title: active ? "挂断自由语音通话" : "开启自由语音通话（免按键 · 边出字边朗读 · 开口打断）",
+          "aria-label": active ? "挂断自由语音通话" : "开启自由语音通话",
+          onClick: function () {
+            if (view) view.toggle();
+          },
+        },
+        h(WaveIcon, { size: 16 })
+      );
+    }
+
+    function InlineVoiceDock(props) {
+      var view = props && props.view;
+      var s = useInlineVoiceView(view);
+      if (!s || (!s.active && !s.error)) return null;
+
+      var phaseLabels = {
+        idle: "自由语音已待机",
+        listening: s.muted ? "麦克风已静音" : "正在聆听，直接开口说话…",
+        recognizing: "SenseVoice 正在识别…",
+        thinking: "DSH 正在思考…（随时开口可打断）",
+        speaking: "正在流式朗读…（随时开口可打断）",
+      };
+
+      var sub = s.error
+        ? s.error
+        : s.phase === "speaking" && s.speakingText
+          ? s.speakingText
+          : s.transcript
+            ? "你说：" + s.transcript
+            : "语音与打字共用当前对话上下文";
+
+      var cls =
+        "dfv-dock " +
+        (s.error ? "error" : s.muted ? "muted" : s.phase);
+
+      var lvl = s.muted ? 0 : Math.min(1, s.level || 0);
+      var heights = [0.45, 0.8, 1, 0.72, 0.5].map(function (w) {
+        var base = s.phase === "speaking" ? 6 : 4;
+        var amp = s.phase === "speaking" ? 11 : 13;
+        return Math.round(base + lvl * amp * w) + "px";
+      });
+
+      var voices = s.voices && s.voices.length ? s.voices : FALLBACK_VOICES;
+
+      return h(
+        "div",
+        { className: cls },
+        h(
+          "div",
+          { className: "dfv-dock-left" },
+          s.active
+            ? h(
+                "div",
+                { className: "dfv-bars", "aria-hidden": "true" },
+                heights.map(function (ht, idx) {
+                  return h("span", { key: idx, className: "dfv-bar", style: { height: ht } });
+                })
+              )
+            : null,
+          h(
+            "div",
+            { className: "dfv-dock-text" },
+            h("span", { className: "dfv-dock-phase" }, s.error ? "自由语音提示" : phaseLabels[s.phase] || "自由语音"),
+            h("span", { className: "dfv-dock-sub", title: sub }, sub)
+          )
+        ),
+        h(
+          "div",
+          { className: "dfv-dock-actions" },
+          s.active
+            ? h(
+                "select",
+                {
+                  className: "dfv-dock-select",
+                  title: "切换说话音色",
+                  value: s.voice || "zh-CN-XiaoxiaoNeural",
+                  onChange: function (e) {
+                    if (view && view.controller) view.controller.changeVoice(e.target.value);
+                  },
+                },
+                voices.map(function (v) {
+                  return h("option", { key: v.id, value: v.id }, v.name);
+                })
+              )
+            : null,
+          s.active
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dfv-dock-btn" + (s.muted ? " warn" : ""),
+                  onClick: function () {
+                    if (view && view.controller) view.controller.setMuted(!s.muted);
+                  },
+                },
+                s.muted ? "取消静音" : "静音"
+              )
+            : null,
+          s.active && s.phase === "listening" && s.capturing
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dfv-dock-btn",
+                  onClick: function () {
+                    if (view && view.controller) view.controller.finalizeUtterance();
+                  },
+                },
+                "说完了"
+              )
+            : null,
+          s.active && (s.phase === "speaking" || s.phase === "thinking")
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dfv-dock-btn warn",
+                  onClick: function () {
+                    if (view && view.controller) view.controller.interrupt();
+                  },
+                },
+                "打断"
+              )
+            : null,
+          s.active
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dfv-dock-btn danger",
+                  onClick: function () {
+                    if (view) view.stop();
+                  },
+                },
+                "挂断"
+              )
+            : h(
+                "button",
+                {
+                  type: "button",
+                  className: "dfv-dock-btn",
+                  onClick: function () {
+                    if (view) view.dismissError();
+                  },
+                },
+                "关闭"
+              )
+        )
+      );
+    }
+
+    /**
+     * 侧边栏独立「自由语音」工作台与音色设置页
+     */
     function VoiceWorkbench() {
       var _status = useState(null);
       var status = _status[0];
@@ -286,7 +1364,6 @@ window.__ModuleLoader__.load({
       var chatAbortRef = useRef(null);
       var transcriptEndRef = useRef(null);
 
-      // VAD 状态
       var preRollRef = useRef([]);
       var speechChunksRef = useRef([]);
       var isCapturingSpeechRef = useRef(false);
@@ -316,12 +1393,8 @@ window.__ModuleLoader__.load({
             return res.json();
           })
           .then(function (data) {
-            if (data && data.config) {
-              configRef.current = data.config;
-            }
-            if (data && data.activeSessionId) {
-              sessionIdRef.current = data.activeSessionId;
-            }
+            if (data && data.config) configRef.current = data.config;
+            if (data && data.activeSessionId) sessionIdRef.current = data.activeSessionId;
             setStatus(data);
             return data;
           })
@@ -335,27 +1408,24 @@ window.__ModuleLoader__.load({
         fetchStatus();
       }, [fetchStatus]);
 
-      var updateConfig = useCallback(
-        function (patch) {
-          configRef.current = Object.assign({}, configRef.current, patch);
-          return fetch(API_BASE + "/api/config", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(patch),
+      var updateConfig = useCallback(function (patch) {
+        configRef.current = Object.assign({}, configRef.current, patch);
+        return fetch(API_BASE + "/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        })
+          .then(function (res) {
+            return res.json();
           })
-            .then(function (res) {
-              return res.json();
-            })
-            .then(function (data) {
-              if (data && data.ok && data.status) {
-                configRef.current = data.status.config;
-                setStatus(data.status);
-              }
-            })
-            .catch(function () {});
-        },
-        []
-      );
+          .then(function (data) {
+            if (data && data.ok && data.status) {
+              configRef.current = data.status.config;
+              setStatus(data.status);
+            }
+          })
+          .catch(function () {});
+      }, []);
 
       var stopAudioPlayback = useCallback(function () {
         if (currentAudioRef.current) {
@@ -428,111 +1498,54 @@ window.__ModuleLoader__.load({
         });
       }, []);
 
-      var speakWithBrowserFallback = useCallback(function (text, token) {
+      var playAudioBlob = useCallback(function (blob, token) {
         return new Promise(function (resolve) {
-          if (token !== turnTokenRef.current) {
-            resolve();
-            return;
-          }
-          if (typeof window === "undefined" || !window.speechSynthesis) {
-            resolve();
+          if (!blob || token !== turnTokenRef.current) {
+            resolve(false);
             return;
           }
           try {
-            var utter = new SpeechSynthesisUtterance(text);
-            utter.lang = "zh-CN";
-            var voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-            var zh = voices.find(function (v) {
-              return v.lang && v.lang.toLowerCase().indexOf("zh") === 0;
-            });
-            if (zh) utter.voice = zh;
-            utter.onend = function () {
-              resolve();
+            var url = URL.createObjectURL(blob);
+            var audio = new Audio(url);
+            currentBlobUrlRef.current = url;
+            currentAudioRef.current = audio;
+
+            var done = function (ok) {
+              if (currentAudioRef.current === audio) currentAudioRef.current = null;
+              if (currentBlobUrlRef.current === url) currentBlobUrlRef.current = null;
+              try {
+                URL.revokeObjectURL(url);
+              } catch (e) {}
+              resolve(ok);
             };
-            utter.onerror = function () {
-              resolve();
+            audio.onended = function () {
+              done(true);
             };
-            window.speechSynthesis.speak(utter);
+            audio.onerror = function () {
+              done(false);
+            };
+            var playPromise = audio.play();
+            if (playPromise && typeof playPromise.catch === "function") {
+              playPromise.catch(function () {
+                done(false);
+              });
+            }
           } catch (e) {
-            resolve();
+            resolve(false);
           }
         });
       }, []);
-
-      var fetchTtsAudioBlob = useCallback(function (sentence, token) {
-        var cfg = configRef.current;
-        return fetch(API_BASE + "/api/tts", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: sentence,
-            voice: cfg.voice,
-            rate: cfg.rate,
-          }),
-        })
-          .then(function (res) {
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            if (token !== turnTokenRef.current) return null;
-            return res.blob();
-          })
-          .catch(function () {
-            return null;
-          });
-      }, []);
-
-      var playAudioBlob = useCallback(
-        function (blob, token) {
-          return new Promise(function (resolve) {
-            if (!blob || token !== turnTokenRef.current) {
-              resolve(false);
-              return;
-            }
-            try {
-              var url = URL.createObjectURL(blob);
-              var audio = new Audio(url);
-              currentBlobUrlRef.current = url;
-              currentAudioRef.current = audio;
-
-              var done = function (ok) {
-                if (currentAudioRef.current === audio) currentAudioRef.current = null;
-                if (currentBlobUrlRef.current === url) currentBlobUrlRef.current = null;
-                try {
-                  URL.revokeObjectURL(url);
-                } catch (e) {}
-                resolve(ok);
-              };
-              audio.onended = function () {
-                done(true);
-              };
-              audio.onerror = function () {
-                done(false);
-              };
-              var playPromise = audio.play();
-              if (playPromise && typeof playPromise.catch === "function") {
-                playPromise.catch(function () {
-                  done(false);
-                });
-              }
-            } catch (e) {
-              resolve(false);
-            }
-          });
-        },
-        []
-      );
 
       var speakSentences = useCallback(
         async function (sentences, token) {
           if (!sentences || !sentences.length) return;
           setCallPhase("speaking");
-
-          // 流水线预取：播放第 i 句的同时预先请求第 i+1 句
-          var nextPromise = fetchTtsAudioBlob(sentences[0], token);
+          var cfg = configRef.current;
+          var nextPromise = fetchTtsBlob(sentences[0], cfg.voice, cfg.rate);
           for (var i = 0; i < sentences.length; i++) {
             if (token !== turnTokenRef.current) return;
             var currentBlobPromise = nextPromise;
-            nextPromise =
-              i + 1 < sentences.length ? fetchTtsAudioBlob(sentences[i + 1], token) : null;
+            nextPromise = i + 1 < sentences.length ? fetchTtsBlob(sentences[i + 1], cfg.voice, cfg.rate) : null;
 
             var blob = await currentBlobPromise;
             if (token !== turnTokenRef.current) return;
@@ -542,15 +1555,19 @@ window.__ModuleLoader__.load({
               var ok = await playAudioBlob(blob, token);
               if (!ok && token === turnTokenRef.current) {
                 setTtsMode("浏览器离线朗读（回退）");
-                await speakWithBrowserFallback(sentences[i], token);
+                await speakFallbackUtterance(sentences[i], function () {
+                  return token === turnTokenRef.current;
+                });
               }
             } else {
               setTtsMode("浏览器离线朗读（回退）");
-              await speakWithBrowserFallback(sentences[i], token);
+              await speakFallbackUtterance(sentences[i], function () {
+                return token === turnTokenRef.current;
+              });
             }
           }
         },
-        [fetchTtsAudioBlob, playAudioBlob, speakWithBrowserFallback, setCallPhase]
+        [playAudioBlob, setCallPhase]
       );
 
       var submitUserText = useCallback(
@@ -619,10 +1636,7 @@ window.__ModuleLoader__.load({
                   ? [data.spokenText]
                   : [];
 
-            if (sentences.length > 0 && inCallRef.current) {
-              await speakSentences(sentences, token);
-            } else if (sentences.length > 0 && !inCallRef.current) {
-              // 手动发文字时也可以朗读，结束后回到空闲
+            if (sentences.length > 0) {
               await speakSentences(sentences, token);
             }
           } catch (err) {
@@ -652,15 +1666,12 @@ window.__ModuleLoader__.load({
         }
 
         var merged = mergeFloat32Chunks(chunks);
-        var seconds = merged.length / inputRate;
-        if (seconds < MIN_UTTERANCE_SECONDS) {
+        if (merged.length / inputRate < MIN_UTTERANCE_SECONDS) {
           if (inCallRef.current) setCallPhase("listening");
           return;
         }
 
-        var downsampled = downsampleTo16k(merged, inputRate);
-        var wavBlob = encodeWavPcm16(downsampled, TARGET_SAMPLE_RATE);
-
+        var wavBlob = encodeWavPcm16(downsampleTo16k(merged, inputRate), TARGET_SAMPLE_RATE);
         setCallPhase("recognizing");
         var myToken = turnTokenRef.current;
 
@@ -766,7 +1777,6 @@ window.__ModuleLoader__.load({
           var processor = audioCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = processor;
 
-          // 必须连到静音增益节点才能触发 onaudioprocess，但绝不回放麦克风到扬声器
           var silentGain = audioCtx.createGain();
           silentGain.gain.value = 0;
           source.connect(processor);
@@ -793,15 +1803,13 @@ window.__ModuleLoader__.load({
             }
 
             var rms = computeRms(copy);
-            var uiLevel = Math.min(1, rms * 14);
-            setLevel(uiLevel);
+            setLevel(Math.min(1, rms * 14));
 
             var cfg = configRef.current;
             var threshold = Number(cfg.vadThreshold) || 0.022;
             var silenceMs = Number(cfg.silenceMs) || 1200;
             var curPhase = phaseRef.current;
 
-            // 开口打断（Barge-in）：AI 正在思考或朗读时，持续高于较高阈值才打断
             if (curPhase === "speaking" || curPhase === "thinking") {
               if (!cfg.bargeInEnabled) {
                 bargeHitFramesRef.current = 0;
@@ -828,7 +1836,6 @@ window.__ModuleLoader__.load({
             if (!isCapturingSpeechRef.current) {
               preRollRef.current.push(copy);
               if (preRollRef.current.length > PRE_ROLL_MAX_FRAMES) preRollRef.current.shift();
-
               if (rms >= threshold) {
                 startHitFramesRef.current += 1;
                 if (startHitFramesRef.current >= SPEECH_START_FRAMES) {
@@ -844,11 +1851,8 @@ window.__ModuleLoader__.load({
               }
             } else {
               speechChunksRef.current.push(copy);
-              if (rms >= threshold * 0.72) {
-                lastLoudAtRef.current = now;
-              }
-              var elapsedSec = (now - speechStartedAtRef.current) / 1000;
-              if (now - lastLoudAtRef.current >= silenceMs || elapsedSec >= MAX_UTTERANCE_SECONDS) {
+              if (rms >= threshold * 0.72) lastLoudAtRef.current = now;
+              if (now - lastLoudAtRef.current >= silenceMs || (now - speechStartedAtRef.current) / 1000 >= MAX_UTTERANCE_SECONDS) {
                 finalizeUtterance();
               }
             }
@@ -890,29 +1894,34 @@ window.__ModuleLoader__.load({
         setMessages([]);
         setNotice({ kind: "ok", text: "已开启全新的语音对话会话" });
         fetch(API_BASE + "/api/session/new", { method: "POST" }).catch(function () {});
-      }, [interruptCurrentTurn, fetchStatus]);
+      }, [interruptCurrentTurn]);
 
       var handleAudition = useCallback(async () => {
         setAuditioning(true);
         var token = ++turnTokenRef.current;
         stopAudioPlayback();
         try {
-          var blob = await fetchTtsAudioBlob("你好，我是你的自由语音助手，现在可以随时开口打断我。", token);
+          var cfg = configRef.current;
+          var blob = await fetchTtsBlob("你好，我是你的自由语音助手，现在可以在普通对话里边出字边朗读，也能随时开口打断我。", cfg.voice, cfg.rate);
           if (blob && blob.size > 0) {
             setTtsMode("Edge 免费神经音色");
             var ok = await playAudioBlob(blob, token);
             if (!ok) {
               setTtsMode("浏览器离线朗读（回退）");
-              await speakWithBrowserFallback("你好，我是你的自由语音助手。", token);
+              await speakFallbackUtterance("你好，我是你的自由语音助手。", function () {
+                return token === turnTokenRef.current;
+              });
             }
           } else {
             setTtsMode("浏览器离线朗读（回退）");
-            await speakWithBrowserFallback("你好，我是你的自由语音助手。", token);
+            await speakFallbackUtterance("你好，我是你的自由语音助手。", function () {
+              return token === turnTokenRef.current;
+            });
           }
         } finally {
           setAuditioning(false);
         }
-      }, [fetchTtsAudioBlob, playAudioBlob, speakWithBrowserFallback, stopAudioPlayback]);
+      }, [playAudioBlob, stopAudioPlayback]);
 
       var handleSendDraft = useCallback(
         function (ev) {
@@ -926,7 +1935,7 @@ window.__ModuleLoader__.load({
       );
 
       var meta = CALL_PHASE_META[phase] || CALL_PHASE_META.idle;
-      var voices = (status && status.voices && status.voices.length ? status.voices : FALLBACK_VOICES);
+      var voices = status && status.voices && status.voices.length ? status.voices : FALLBACK_VOICES;
       var workspaces = (status && status.workspaces) || [];
       var cfg = (status && status.config) || configRef.current;
       var asrStatus = (status && status.asrStatus) || { ready: false, mode: "unavailable", detail: "检测中..." };
@@ -953,10 +1962,10 @@ window.__ModuleLoader__.load({
                   "span",
                   { className: "dfv-badge" },
                   h("span", { className: "dfv-dot " + (inCall ? "ok" : "off") }),
-                  inCall ? "通话中" : "待机"
+                  inCall ? "通话中" : "v0.2.0"
                 )
               ),
-              h("div", { className: "dfv-sub" }, "0 费用 · 0 显存 · 本地 SenseVoice 识别 + 自然神经音色 · 免按键开口打断")
+              h("div", { className: "dfv-sub" }, "0 费用 · 0 显存 · 本地 SenseVoice 识别 + 自然神经音色 · 对话内流式朗读与开口打断")
             ),
             h(
               "div",
@@ -982,18 +1991,18 @@ window.__ModuleLoader__.load({
             )
           ),
 
-          notice
-            ? h("div", { className: "dfv-banner " + (notice.kind || "") }, notice.text)
-            : null,
+          h(
+            "div",
+            { className: "dfv-banner info" },
+            "新版已支持直接在普通对话中使用：打开任意会话，点击输入框右下角的「声波按钮」即可免按键自由通话、边出字边朗读、随时开口打断。本页可用于调音色、试听和独立通话。"
+          ),
 
-          !asrStatus.ready
-            ? h("div", { className: "dfv-banner warn" }, asrStatus.detail)
-            : null,
+          notice ? h("div", { className: "dfv-banner " + (notice.kind || "") }, notice.text) : null,
+          !asrStatus.ready ? h("div", { className: "dfv-banner warn" }, asrStatus.detail) : null,
 
           h(
             "div",
             { className: "dfv-grid" },
-            // 左侧：通话主舞台 + 对话文字记录
             h(
               "div",
               { style: { display: "grid", gap: "18px" } },
@@ -1112,7 +2121,6 @@ window.__ModuleLoader__.load({
               )
             ),
 
-            // 右侧：音色与通话偏好设置
             h(
               "div",
               { className: "dfv-card" },
@@ -1220,7 +2228,7 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "dfv-field" },
-                h("label", { className: "dfv-label" }, "对话工作区"),
+                h("label", { className: "dfv-label" }, "对话工作区（独立通话用）"),
                 h(
                   "select",
                   {
@@ -1262,7 +2270,7 @@ window.__ModuleLoader__.load({
                   "span",
                   { className: "dfv-toggle-text" },
                   h("span", { className: "dfv-toggle-title" }, "口语简短回复模式"),
-                  h("span", { className: "dfv-toggle-desc" }, "提示 AI 控制在 2～5 句内，对话更像打电话")
+                  h("span", { className: "dfv-toggle-desc" }, "提示独立通话控制在 2～5 句内")
                 ),
                 h("input", {
                   type: "checkbox",
@@ -1276,7 +2284,7 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "dfv-hint", style: { marginTop: "6px" } },
-                "提示：如果使用音箱外放，建议把灵敏度调到「抗噪」或戴耳机，打断效果最接近 ChatGPT 语音通话。以后若想换本地 GPU 音色，随时可切回 Breeze Voice。"
+                "提示：在普通对话里改动音色、语速、灵敏度和开口打断开关会立即同步生效。外放音箱建议设为「抗噪」或戴耳机。"
               )
             )
           )
@@ -1285,6 +2293,62 @@ window.__ModuleLoader__.load({
     }
 
     var inject = ["slots"];
+
+    function registerInChatSlots(slots, sessions) {
+      var views = new Map();
+      var injectView = function (sessionId) {
+        var view = views.get(sessionId);
+        if (!view) {
+          var binding = sessions && typeof sessions.binding === "function" ? sessions.binding(sessionId) : null;
+          var scope = sessions && typeof sessions.scope === "function" ? sessions.scope(sessionId) : null;
+          var conversation = scope && typeof scope.get === "function" ? scope.get("conversation") : null;
+          view = new InlineVoiceView(binding, conversation, function () {
+            if (views.get(sessionId) === view) views.delete(sessionId);
+          });
+          views.set(sessionId, view);
+        }
+        return { view: view };
+      };
+
+      var disposers = [];
+      var d1 = slots.inject("conversation.input.right", function () {
+        return slots.register(
+          {
+            name: "conversation.input.right",
+            id: "dsh-free-voice-btn",
+            order: 22,
+            inject: injectView,
+          },
+          InlineVoiceButton
+        );
+      });
+      if (typeof d1 === "function") disposers.push(d1);
+
+      var d2 = slots.inject("conversation.input.dock", function () {
+        return slots.register(
+          {
+            name: "conversation.input.dock",
+            id: "dsh-free-voice-dock",
+            order: 12,
+            inject: injectView,
+          },
+          InlineVoiceDock
+        );
+      });
+      if (typeof d2 === "function") disposers.push(d2);
+
+      return function cleanup() {
+        for (var i = 0; i < disposers.length; i++) {
+          try {
+            disposers[i]();
+          } catch (e) {}
+        }
+        views.forEach(function (v) {
+          v.dispose();
+        });
+        views.clear();
+      };
+    }
 
     function apply(ctx) {
       var slots = ctx.get("slots");
@@ -1321,10 +2385,40 @@ window.__ModuleLoader__.load({
           VoiceWorkbench
         );
       });
+
+      // 动态可选绑定 sessions 服务：热重载干净卸载，不影响低版本宿主激活
+      var directSessions = typeof ctx.get === "function" ? ctx.get("sessions") : null;
+      if (directSessions) {
+        if (typeof ctx.effect === "function") {
+          ctx.effect(function () {
+            return registerInChatSlots(slots, directSessions);
+          }, "dsh-free-voice:in-chat");
+        } else {
+          registerInChatSlots(slots, directSessions);
+        }
+      } else if (typeof ctx.inject === "function") {
+        ctx.inject(["sessions"], function (subCtx) {
+          var s = typeof subCtx.get === "function" ? subCtx.get("sessions") : null;
+          if (!s) return;
+          if (typeof subCtx.effect === "function") {
+            subCtx.effect(function () {
+              return registerInChatSlots(slots, s);
+            }, "dsh-free-voice:in-chat");
+          } else {
+            registerInChatSlots(slots, s);
+          }
+        });
+      }
     }
 
     exports.VoiceIcon = VoiceIcon;
+    exports.WaveIcon = WaveIcon;
     exports.VoiceWorkbench = VoiceWorkbench;
+    exports.InlineVoiceButton = InlineVoiceButton;
+    exports.InlineVoiceDock = InlineVoiceDock;
+    exports.InlineVoiceView = InlineVoiceView;
+    exports.InlineVoiceController = InlineVoiceController;
+    exports.StreamReplyFeed = StreamReplyFeed;
     exports.encodeWavPcm16 = encodeWavPcm16;
     exports.downsampleTo16k = downsampleTo16k;
     exports.inject = inject;

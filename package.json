@@ -1,6 +1,6 @@
 {
   "name": "dsh-free-voice",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Free, zero-VRAM hands-free voice conversation plugin for DeepSeek Harness with VAD, barge-in interruption, local SenseVoice ASR, and Edge Neural TTS.",
   "type": "module",
   "license": "MIT",
@@ -20,8 +20,10 @@
     "client": {
       "platform": "web",
       "inject": [
+        "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-sidebar"
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation"
       ]
     }
   },

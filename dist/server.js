@@ -4,7 +4,7 @@
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import { ALLOWED_VOICE_IDS, synthesizeEdgeTts, VOICE_PRESETS } from './edge-tts.js';
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.2.0';
 const CORS_HEADERS = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',

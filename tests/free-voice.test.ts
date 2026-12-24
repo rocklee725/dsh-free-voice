@@ -299,7 +299,7 @@ describe('VoiceControlServer HTTP API', () => {
       expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
 
       const health = await (await fetch(`${url}/api/health`)).json();
-      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.1.0' });
+      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.2.0' });
 
       const status = await (await fetch(`${url}/api/status`)).json();
       expect(status.hostReady.sessionController).toBe(true);
@@ -367,7 +367,7 @@ describe('VoiceControlServer HTTP API', () => {
 });
 
 describe('client.js bundle & manifest checks', () => {
-  it('registers all 3 official DSH UI slots and exports WAV helpers', () => {
+  it('registers all 5 DSH UI slots (including in-chat button + dock sharing one view) and disposes cleanly', () => {
     const clientPath = path.resolve(__dirname, '../client.js');
     const code = fs.readFileSync(clientPath, 'utf8');
     let loaded: { id: string; factory: (req: (m: string) => unknown) => Record<string, unknown> } | null = null;
@@ -384,10 +384,12 @@ describe('client.js bundle & manifest checks', () => {
       Date,
       Math,
       JSON,
+      Map,
       ArrayBuffer,
       DataView,
       Float32Array,
       Blob,
+      queueMicrotask,
     };
 
     vm.runInNewContext(code, sandbox, { filename: 'client.js' });
@@ -396,7 +398,7 @@ describe('client.js bundle & manifest checks', () => {
 
     const fakeReact = {
       createElement: () => ({}),
-      useState: (v: unknown) => [v, () => {}],
+      useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => {}],
       useEffect: () => {},
       useRef: (v: unknown) => ({ current: v }),
       useCallback: (fn: unknown) => fn,
@@ -406,16 +408,35 @@ describe('client.js bundle & manifest checks', () => {
       throw new Error(`Unexpected require: ${id}`);
     });
 
-    const registered: Array<{ name: string; key?: string; id?: string; label?: string }> = [];
+    const registered: Array<{ name: string; key?: string; id?: string; label?: string; inject?: (sid: string) => { view: unknown } }> = [];
+    const slotDisposers: ReturnType<typeof vi.fn>[] = [];
     const fakeSlots = {
       inject: (_slotName: string, fn: () => unknown) => fn(),
-      register: (meta: { name: string; key?: string; id?: string; label?: string }) => {
+      register: (meta: { name: string; key?: string; id?: string; label?: string; inject?: (sid: string) => { view: unknown } }) => {
         registered.push(meta);
-        return () => {};
+        const dispose = vi.fn();
+        slotDisposers.push(dispose);
+        return dispose;
       },
     };
-    (mod.apply as (ctx: { get: (k: string) => unknown }) => void)({
-      get: (k: string) => (k === 'slots' ? fakeSlots : undefined),
+    const effectCleanups: Array<() => void> = [];
+    const fakeSessions = {
+      binding: (sid: string) => ({
+        sessionId: sid,
+        eventSource: { getSnapshot: () => ({ entries: [] }), subscribe: () => () => {} },
+        session: { getSnapshot: () => ({ running: false, removed: false }), subscribe: () => () => {} },
+      }),
+      scope: () => ({
+        get: (k: string) => (k === 'conversation' ? { send: vi.fn(async () => {}), cancel: vi.fn(async () => {}) } : undefined),
+      }),
+    };
+
+    (mod.apply as (ctx: Record<string, unknown>) => void)({
+      get: (k: string) => (k === 'slots' ? fakeSlots : k === 'sessions' ? fakeSessions : undefined),
+      effect: (fn: () => (() => void) | void) => {
+        const c = fn();
+        if (typeof c === 'function') effectCleanups.push(c);
+      },
     });
 
     expect(registered).toEqual(
@@ -423,14 +444,139 @@ describe('client.js bundle & manifest checks', () => {
         expect.objectContaining({ name: 'sidebar.panellist', id: 'dsh-free-voice', label: '自由语音' }),
         expect.objectContaining({ name: 'main', key: 'dsh-free-voice' }),
         expect.objectContaining({ name: 'plugins.bundle.config', key: 'dsh-free-voice' }),
+        expect.objectContaining({ name: 'conversation.input.right', id: 'dsh-free-voice-btn' }),
+        expect.objectContaining({ name: 'conversation.input.dock', id: 'dsh-free-voice-dock' }),
       ])
     );
+
+    const btnMeta = registered.find((r) => r.id === 'dsh-free-voice-btn')!;
+    const dockMeta = registered.find((r) => r.id === 'dsh-free-voice-dock')!;
+    const v1 = btnMeta.inject!('session-abc').view;
+    const v2 = dockMeta.inject!('session-abc').view;
+    expect(v1).toBe(v2);
+
+    for (const c of effectCleanups) c();
+    // 2 个对话内槽位均应被正确注销
+    expect(slotDisposers[3]).toHaveBeenCalledTimes(1);
+    expect(slotDisposers[4]).toHaveBeenCalledTimes(1);
 
     const ds = (mod.downsampleTo16k as (a: Float32Array, sr: number) => Float32Array)(
       new Float32Array(4800),
       48000
     );
     expect(ds.length).toBe(1600);
+  });
+
+  it('StreamReplyFeed streams live-chunk sentences, skips history, code fences, and reasoning blocks', () => {
+    const clientPath = path.resolve(__dirname, '../client.js');
+    const code = fs.readFileSync(clientPath, 'utf8');
+    let loaded: { id: string; factory: (req: (m: string) => unknown) => Record<string, unknown> } | null = null;
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(def: { id: string; factory: (req: (m: string) => unknown) => Record<string, unknown> }) {
+            loaded = def;
+          },
+        },
+      },
+      console,
+      Date,
+      Math,
+      JSON,
+      Map,
+      ArrayBuffer,
+      DataView,
+      Float32Array,
+      Blob,
+      queueMicrotask,
+    };
+    vm.runInNewContext(code, sandbox, { filename: 'client.js' });
+    const fakeReact = {
+      createElement: () => ({}),
+      useState: (v: unknown) => [v, () => {}],
+      useEffect: () => {},
+      useRef: (v: unknown) => ({ current: v }),
+      useCallback: (fn: unknown) => fn,
+    };
+    const mod = loaded!.factory(() => fakeReact);
+    const StreamReplyFeed = mod.StreamReplyFeed as new (
+      onSentence: (s: string) => void,
+      onTurnEnd: () => void
+    ) => {
+      reset: (entries: unknown[]) => void;
+      accept: (snapshot: Record<string, unknown>) => void;
+    };
+
+    const spoken: string[] = [];
+    const onEnd = vi.fn();
+    const feed = new StreamReplyFeed((s) => spoken.push(s), onEnd);
+
+    // 历史消息 baseline seq=10
+    feed.reset([{ event: { seq: 10, type: 'assistant/message', data: { turn: 1 } } }]);
+    feed.accept({
+      change: {
+        kind: 'append',
+        entries: [{ event: { seq: 9, type: 'assistant/live-chunk', data: { turn: 1, step: 0, chunk: { type: 'text-delta', text: '旧消息不应朗读。' } } } }],
+      },
+    });
+    expect(spoken).toEqual([]);
+
+    // 新回合 turn=2：流式分句 + 跳过代码块 + 只补缺失尾部 + 忽略 reasoning
+    feed.accept({
+      change: {
+        kind: 'append',
+        entries: [
+          { event: { seq: 11, type: 'turn/start', data: { turn: 2 } } },
+          { event: { seq: 12, type: 'assistant/live-chunk', data: { turn: 2, step: 0, chunk: { type: 'text-delta', text: '好的，我' } } } },
+          { event: { seq: 13, type: 'assistant/live-chunk', data: { turn: 2, step: 0, chunk: { type: 'text-delta', text: '马上处理。这里有代码```js\nconst a = 1;\n```完成' } } } },
+        ],
+      },
+    });
+    expect(spoken).toEqual(['好的，我马上处理。', '这里有代码']);
+
+    feed.accept({
+      change: {
+        kind: 'settle-assistant',
+        entry: {
+          event: {
+            seq: 14,
+            type: 'assistant/message',
+            surfaceOp: 'append',
+            data: {
+              turn: 2,
+              step: 0,
+              message: {
+                content: [
+                  { type: 'reasoning', text: 'secret thinking must not be spoken' },
+                  { type: 'text', text: '好的，我马上处理。这里有代码```js\nconst a = 1;\n```完成啦！' },
+                ],
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(spoken).toEqual(['好的，我马上处理。', '这里有代码', '完成啦！']);
+
+    feed.accept({
+      change: {
+        kind: 'append',
+        entries: [{ event: { seq: 15, type: 'turn/end', data: { turn: 2 } } }],
+      },
+    });
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    // 下一回合 turn=3（如用户直接打字发消息）也能正常流式朗读
+    feed.accept({
+      change: {
+        kind: 'append',
+        entries: [
+          { event: { seq: 16, type: 'turn/start', data: { turn: 3 } } },
+          { event: { seq: 17, type: 'assistant/live-chunk', data: { turn: 3, step: 0, chunk: { type: 'text-delta', text: '打字回复也会念。' } } } },
+        ],
+      },
+    });
+    expect(spoken).toEqual(['好的，我马上处理。', '这里有代码', '完成啦！', '打字回复也会念。']);
   });
 
   it('has clean package.json, cordis.patch.yml, and zero hardcoded local paths', () => {

@@ -5,7 +5,7 @@ import { LocalAsrEngine } from './asr.js';
 import { VoiceStore } from './store.js';
 import type { VoiceStatusSnapshot } from './types.js';
 import { VoiceSessionController } from './voice-session.js';
-export declare const PLUGIN_VERSION = "0.1.0";
+export declare const PLUGIN_VERSION = "0.2.0";
 export type TtsSynthesizerFn = (opts: {
     text: string;
     voice?: string;
