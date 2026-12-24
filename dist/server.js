@@ -1,14 +1,18 @@
 /**
  * dsh-free-voice 本地 HTTP 控制服务（仅绑定 127.0.0.1:4321）
+ * - 支持在本地 GPU Qwen3-TTS 1.7B 真人音色与微软 Edge 免费音色之间无缝切换
+ * - 本地 GPU 服务不可用或报错时自动无感回退至 Edge，确保对话不中断
  */
 import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import { ALLOWED_VOICE_IDS, synthesizeEdgeTts, VOICE_PRESETS } from './edge-tts.js';
-export const PLUGIN_VERSION = '0.2.0';
+import { probeLocalTts, QWEN_SPEAKER_PRESETS, synthesizeLocalQwenTts, unloadLocalTts, } from './local-tts.js';
+export const PLUGIN_VERSION = '0.3.0';
 const CORS_HEADERS = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Expose-Headers': 'X-TTS-Engine',
 };
 const MAX_JSON_BYTES = 12 * 1024 * 1024;
 const MAX_WAV_BYTES = 10 * 1024 * 1024;
@@ -17,6 +21,9 @@ export class VoiceControlServer {
     asr;
     session;
     synthesizeTts;
+    synthesizeLocalTts;
+    probeLocalTtsFn;
+    unloadLocalTtsFn;
     server;
     retryTimer;
     activePort = 4321;
@@ -26,14 +33,21 @@ export class VoiceControlServer {
         this.asr = deps.asr;
         this.session = deps.session;
         this.synthesizeTts = deps.synthesizeTts ?? synthesizeEdgeTts;
+        this.synthesizeLocalTts = deps.synthesizeLocalTts ?? synthesizeLocalQwenTts;
+        this.probeLocalTtsFn = deps.probeLocalTts ?? probeLocalTts;
+        this.unloadLocalTtsFn = deps.unloadLocalTts ?? unloadLocalTts;
     }
-    getSnapshot() {
+    async getSnapshot() {
+        const cfg = this.store.getConfig();
         const readiness = this.session.getReadiness();
+        const localTtsStatus = await this.probeLocalTtsFn(cfg.localTtsUrl);
         return {
             version: PLUGIN_VERSION,
             port: this.activePort,
-            config: this.store.getConfig(),
+            config: cfg,
             voices: VOICE_PRESETS,
+            qwenSpeakers: QWEN_SPEAKER_PRESETS,
+            localTtsStatus,
             workspaces: this.session.listWorkspaces(),
             activeSessionId: this.session.getActiveSessionId(),
             activeTurnRunning: this.session.isTurnRunning(),
@@ -108,17 +122,41 @@ export class VoiceControlServer {
                 return;
             }
             if (method === 'GET' && url.pathname === '/api/status') {
-                this.sendJson(res, 200, this.getSnapshot());
+                this.getSnapshot()
+                    .then((snap) => this.sendJson(res, 200, snap))
+                    .catch((err) => this.sendJson(res, 500, {
+                    ok: false,
+                    error: err instanceof Error ? err.message : String(err),
+                }));
                 return;
             }
             if (method === 'POST' && url.pathname === '/api/config') {
                 this.readJsonBody(req)
-                    .then((body) => {
+                    .then(async (body) => {
                     this.store.updateConfig(body, ALLOWED_VOICE_IDS);
-                    this.sendJson(res, 200, { ok: true, status: this.getSnapshot() });
+                    const status = await this.getSnapshot();
+                    this.sendJson(res, 200, { ok: true, status });
                 })
                     .catch((err) => {
                     this.sendJson(res, 400, {
+                        ok: false,
+                        error: err instanceof Error ? err.message : String(err),
+                    });
+                });
+                return;
+            }
+            if (method === 'POST' && url.pathname === '/api/local-tts/unload') {
+                const cfg = this.store.getConfig();
+                this.unloadLocalTtsFn(cfg.localTtsUrl)
+                    .then(async (result) => {
+                    const localTtsStatus = await this.probeLocalTtsFn(cfg.localTtsUrl);
+                    this.sendJson(res, result.ok ? 200 : 502, {
+                        ...result,
+                        localTtsStatus,
+                    });
+                })
+                    .catch((err) => {
+                    this.sendJson(res, 502, {
                         ok: false,
                         error: err instanceof Error ? err.message : String(err),
                     });
@@ -199,15 +237,63 @@ export class VoiceControlServer {
                         return;
                     }
                     const cfg = this.store.getConfig();
+                    const requestedEngine = body.engine;
+                    const engine = requestedEngine === 'edge' || requestedEngine === 'qwen3-local'
+                        ? requestedEngine
+                        : cfg.ttsEngine;
                     const voice = typeof body.voice === 'string' && body.voice.trim()
                         ? body.voice.trim()
                         : cfg.voice;
                     const rate = typeof body.rate === 'string' && body.rate.trim() ? body.rate.trim() : cfg.rate;
+                    const speaker = typeof body.speaker === 'string' && body.speaker.trim()
+                        ? body.speaker.trim()
+                        : cfg.qwenSpeaker;
+                    const instruct = typeof body.instruct === 'string' ? body.instruct.trim() : cfg.qwenInstruct;
+                    if (engine === 'qwen3-local') {
+                        try {
+                            const localRes = await this.synthesizeLocalTts({
+                                baseUrl: cfg.localTtsUrl,
+                                text,
+                                speaker,
+                                instruct,
+                                language: 'Auto',
+                                timeoutMs: 60000,
+                            });
+                            res.writeHead(200, {
+                                ...CORS_HEADERS,
+                                'Content-Type': localRes.contentType || 'audio/wav',
+                                'Content-Length': localRes.audio.length,
+                                'X-TTS-Engine': 'qwen3-local',
+                                'Cache-Control': 'no-store',
+                            });
+                            res.end(localRes.audio);
+                            return;
+                        }
+                        catch {
+                            // 本地 GPU 服务未启动或推理失败时自动回退 Edge，保证对话不哑火
+                            const fallbackAudio = await this.synthesizeTts({
+                                text,
+                                voice,
+                                rate,
+                                timeoutMs: 15000,
+                            });
+                            res.writeHead(200, {
+                                ...CORS_HEADERS,
+                                'Content-Type': 'audio/mpeg',
+                                'Content-Length': fallbackAudio.length,
+                                'X-TTS-Engine': 'edge-fallback',
+                                'Cache-Control': 'no-store',
+                            });
+                            res.end(fallbackAudio);
+                            return;
+                        }
+                    }
                     const audio = await this.synthesizeTts({ text, voice, rate, timeoutMs: 15000 });
                     res.writeHead(200, {
                         ...CORS_HEADERS,
                         'Content-Type': 'audio/mpeg',
                         'Content-Length': audio.length,
+                        'X-TTS-Engine': 'edge',
                         'Cache-Control': 'no-store',
                     });
                     res.end(audio);

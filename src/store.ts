@@ -5,11 +5,22 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { VoiceConfig, VoiceTurnRecord } from './types.js';
+import {
+  ALLOWED_QWEN_SPEAKERS,
+  DEFAULT_LOCAL_TTS_URL,
+  DEFAULT_QWEN_INSTRUCT,
+  DEFAULT_QWEN_SPEAKER,
+  normalizeLocalTtsUrl,
+} from './local-tts.js';
+import type { TtsEngine, VoiceConfig, VoiceTurnRecord } from './types.js';
 
 export const DEFAULT_VOICE_ID = 'zh-CN-XiaoxiaoNeural';
 
 export const DEFAULT_CONFIG: VoiceConfig = {
+  ttsEngine: 'qwen3-local',
+  localTtsUrl: DEFAULT_LOCAL_TTS_URL,
+  qwenSpeaker: DEFAULT_QWEN_SPEAKER,
+  qwenInstruct: DEFAULT_QWEN_INSTRUCT,
   voice: DEFAULT_VOICE_ID,
   rate: '+0%',
   silenceMs: 1200,
@@ -22,6 +33,7 @@ export const DEFAULT_CONFIG: VoiceConfig = {
 
 const MAX_RECENT_TURNS = 30;
 const RATE_RE = /^[+-]?\d{1,3}%$/;
+const ALLOWED_ENGINES = new Set<TtsEngine>(['edge', 'qwen3-local']);
 
 export function resolveDataDir(customDir?: string): string {
   if (customDir && customDir.trim()) return path.resolve(customDir.trim());
@@ -44,6 +56,22 @@ export function sanitizeConfigPatch(
   allowedVoices?: Set<string>
 ): VoiceConfig {
   const next: VoiceConfig = { ...current };
+
+  if (typeof patch.ttsEngine === 'string' && ALLOWED_ENGINES.has(patch.ttsEngine as TtsEngine)) {
+    next.ttsEngine = patch.ttsEngine as TtsEngine;
+  }
+
+  if (patch.localTtsUrl !== undefined) {
+    next.localTtsUrl = normalizeLocalTtsUrl(patch.localTtsUrl, next.localTtsUrl);
+  }
+
+  if (typeof patch.qwenSpeaker === 'string' && ALLOWED_QWEN_SPEAKERS.has(patch.qwenSpeaker.trim())) {
+    next.qwenSpeaker = patch.qwenSpeaker.trim();
+  }
+
+  if (typeof patch.qwenInstruct === 'string') {
+    next.qwenInstruct = patch.qwenInstruct.trim().slice(0, 300);
+  }
 
   if (typeof patch.voice === 'string' && patch.voice.trim()) {
     const candidate = patch.voice.trim();

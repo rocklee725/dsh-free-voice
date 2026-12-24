@@ -52,6 +52,18 @@ window.__ModuleLoader__.load({
       { id: "zh-CN-shaanxi-XiaoniNeural", name: "晓妮", style: "陕西特色女声" },
     ];
 
+    var FALLBACK_QWEN_SPEAKERS = [
+      { id: "Serena", name: "Serena", style: "温柔自然女声（推荐）" },
+      { id: "Vivian", name: "Vivian", style: "明亮灵动女声" },
+      { id: "Uncle_Fu", name: "Uncle_Fu", style: "沉稳醇厚男声" },
+      { id: "Dylan", name: "Dylan", style: "北京青年男声" },
+      { id: "Eric", name: "Eric", style: "四川活泼男声" },
+      { id: "Ryan", name: "Ryan", style: "节奏感强英文男声" },
+      { id: "Aiden", name: "Aiden", style: "阳光美式英文男声" },
+      { id: "Ono_Anna", name: "Ono_Anna", style: "轻快日语女声" },
+      { id: "Sohee", name: "Sohee", style: "温暖韩语女声" },
+    ];
+
     var SCOPED_CSS = [
       /* —— 独立工作台 —— */
       ".dfv-root{--dfv-bg:#0d0e11;--dfv-surface:#131418;--dfv-card:#181a20;--dfv-line:rgba(255,255,255,.08);--dfv-line-strong:rgba(255,255,255,.15);--dfv-text:#f3f4f6;--dfv-sec:#9ca3af;--dfv-muted:#6b7280;--dfv-ok:#10b981;--dfv-warn:#f59e0b;--dfv-danger:#ef4444;--dfv-accent:#38bdf8;--dfv-indigo:#818cf8;color-scheme:dark;min-height:100%;background:var(--dfv-bg);color:var(--dfv-text);font:400 14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;overflow-y:auto;}",
@@ -424,22 +436,32 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * 共享 TTS 播放工具（Edge MP3 优先，断网自动回退 browser speechSynthesis）
+     * 共享 TTS 播放工具（支持本地 Qwen3-TTS 1.7B / Edge 免费音色，断网回退 speechSynthesis）
      */
-    function fetchTtsBlob(sentence, voice, rate, signal) {
+    function fetchTtsBlob(sentence, opts, signal) {
+      var payload =
+        typeof opts === "string"
+          ? { text: sentence, voice: opts }
+          : {
+              text: sentence,
+              engine: opts && opts.ttsEngine,
+              voice: opts && opts.voice,
+              rate: opts && opts.rate,
+              speaker: opts && opts.qwenSpeaker,
+              instruct: opts && opts.qwenInstruct,
+            };
       return fetch(API_BASE + "/api/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: sentence,
-          voice: voice,
-          rate: rate,
-        }),
+        body: JSON.stringify(payload),
         signal: signal,
       })
         .then(function (res) {
           if (!res.ok) throw new Error("HTTP " + res.status);
-          return res.blob();
+          var engineHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-TTS-Engine") : "";
+          return res.blob().then(function (blob) {
+            return { blob: blob, engine: engineHeader || "" };
+          });
         })
         .catch(function () {
           return null;
@@ -488,11 +510,17 @@ window.__ModuleLoader__.load({
         transcript: "",
         speakingText: "",
         error: "",
+        ttsEngine: "qwen3-local",
+        qwenSpeaker: "Serena",
+        qwenSpeakers: FALLBACK_QWEN_SPEAKERS,
         voice: "zh-CN-XiaoxiaoNeural",
         voices: FALLBACK_VOICES,
         capturing: false,
       };
       this.config = {
+        ttsEngine: "qwen3-local",
+        qwenSpeaker: "Serena",
+        qwenInstruct: "用自然放松、像真人在面对面聊天的温和语气说，语速适中",
         voice: "zh-CN-XiaoxiaoNeural",
         rate: "+0%",
         silenceMs: 1200,
@@ -634,7 +662,7 @@ window.__ModuleLoader__.load({
       var item = { text: text, gen: this.generation };
       // 提前发起 TTS 预取，做到第 i 句播放时第 i+1 句已下载好
       var abortSignal = this.ttsAbort ? this.ttsAbort.signal : undefined;
-      item.blobPromise = fetchTtsBlob(text, this.config.voice, this.config.rate, abortSignal);
+      item.blobPromise = fetchTtsBlob(text, this.config, abortSignal);
       this.queue.push(item);
       this.patch({ speakingText: text });
       this.pumpQueue();
@@ -688,8 +716,9 @@ window.__ModuleLoader__.load({
           var item = this.queue.shift();
           if (!item || item.gen !== myGen) continue;
           this.patch({ speakingText: item.text });
-          var blob = await item.blobPromise;
+          var fetched = await item.blobPromise;
           if (!this.state.active || myGen !== this.generation) break;
+          var blob = fetched && fetched.blob ? fetched.blob : null;
           if (blob && blob.size > 0) {
             var ok = await this.playBlob(blob, myGen);
             if (!ok && this.state.active && myGen === this.generation) {
@@ -807,12 +836,32 @@ window.__ModuleLoader__.load({
     };
 
     InlineVoiceController.prototype.changeVoice = function (voiceId) {
+      if (this.config.ttsEngine === "qwen3-local") {
+        this.config.qwenSpeaker = voiceId;
+        this.patch({ qwenSpeaker: voiceId });
+        fetch(API_BASE + "/api/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ qwenSpeaker: voiceId }),
+        }).catch(function () {});
+        return;
+      }
       this.config.voice = voiceId;
       this.patch({ voice: voiceId });
       fetch(API_BASE + "/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voice: voiceId }),
+      }).catch(function () {});
+    };
+
+    InlineVoiceController.prototype.changeEngine = function (engine) {
+      this.config.ttsEngine = engine;
+      this.patch({ ttsEngine: engine });
+      fetch(API_BASE + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ttsEngine: engine }),
       }).catch(function () {});
     };
 
@@ -837,9 +886,13 @@ window.__ModuleLoader__.load({
       if (snap && snap.config) {
         this.config = Object.assign({}, this.config, snap.config);
       }
-      if (snap && snap.voices && snap.voices.length) {
-        this.patch({ voices: snap.voices, voice: this.config.voice });
-      }
+      this.patch({
+        voices: snap && snap.voices && snap.voices.length ? snap.voices : FALLBACK_VOICES,
+        qwenSpeakers: snap && snap.qwenSpeakers && snap.qwenSpeakers.length ? snap.qwenSpeakers : FALLBACK_QWEN_SPEAKERS,
+        ttsEngine: this.config.ttsEngine || "qwen3-local",
+        qwenSpeaker: this.config.qwenSpeaker || "Serena",
+        voice: this.config.voice || "zh-CN-XiaoxiaoNeural",
+      });
       if (snap && snap.asrStatus && !snap.asrStatus.ready) {
         this.patch({ error: snap.asrStatus.detail });
         return;
@@ -1043,6 +1096,9 @@ window.__ModuleLoader__.load({
             transcript: "",
             speakingText: "",
             error: "",
+            ttsEngine: "qwen3-local",
+            qwenSpeaker: "Serena",
+            qwenSpeakers: FALLBACK_QWEN_SPEAKERS,
             voice: "zh-CN-XiaoxiaoNeural",
             voices: FALLBACK_VOICES,
             capturing: false,
@@ -1187,7 +1243,11 @@ window.__ModuleLoader__.load({
         return Math.round(base + lvl * amp * w) + "px";
       });
 
-      var voices = s.voices && s.voices.length ? s.voices : FALLBACK_VOICES;
+      var isQwen = s.ttsEngine === "qwen3-local";
+      var voices = isQwen
+        ? (s.qwenSpeakers && s.qwenSpeakers.length ? s.qwenSpeakers : FALLBACK_QWEN_SPEAKERS)
+        : (s.voices && s.voices.length ? s.voices : FALLBACK_VOICES);
+      var selectedVoice = isQwen ? (s.qwenSpeaker || "Serena") : (s.voice || "zh-CN-XiaoxiaoNeural");
 
       return h(
         "div",
@@ -1219,8 +1279,23 @@ window.__ModuleLoader__.load({
                 "select",
                 {
                   className: "dfv-dock-select",
+                  title: "切换语音引擎",
+                  value: s.ttsEngine || "qwen3-local",
+                  onChange: function (e) {
+                    if (view && view.controller) view.controller.changeEngine(e.target.value);
+                  },
+                },
+                h("option", { value: "qwen3-local" }, "5090 真人"),
+                h("option", { value: "edge" }, "Edge 免费")
+              )
+            : null,
+          s.active
+            ? h(
+                "select",
+                {
+                  className: "dfv-dock-select",
                   title: "切换说话音色",
-                  value: s.voice || "zh-CN-XiaoxiaoNeural",
+                  value: selectedVoice,
                   onChange: function (e) {
                     if (view && view.controller) view.controller.changeVoice(e.target.value);
                   },
@@ -1336,14 +1411,22 @@ window.__ModuleLoader__.load({
       var auditioning = _auditioning[0];
       var setAuditioning = _auditioning[1];
 
-      var _ttsMode = useState("Edge 免费神经音色");
+      var _ttsMode = useState("Qwen3-TTS 真人音色");
       var ttsMode = _ttsMode[0];
       var setTtsMode = _ttsMode[1];
+
+      var _unloading = useState(false);
+      var unloading = _unloading[0];
+      var setUnloading = _unloading[1];
 
       var inCallRef = useRef(false);
       var phaseRef = useRef("idle");
       var mutedRef = useRef(false);
       var configRef = useRef({
+        ttsEngine: "qwen3-local",
+        localTtsUrl: "http://127.0.0.1:4322",
+        qwenSpeaker: "Serena",
+        qwenInstruct: "用自然放松、像真人在面对面聊天的温和语气说，语速适中",
         voice: "zh-CN-XiaoxiaoNeural",
         rate: "+0%",
         silenceMs: 1200,
@@ -1541,17 +1624,25 @@ window.__ModuleLoader__.load({
           if (!sentences || !sentences.length) return;
           setCallPhase("speaking");
           var cfg = configRef.current;
-          var nextPromise = fetchTtsBlob(sentences[0], cfg.voice, cfg.rate);
+          var nextPromise = fetchTtsBlob(sentences[0], cfg);
           for (var i = 0; i < sentences.length; i++) {
             if (token !== turnTokenRef.current) return;
             var currentBlobPromise = nextPromise;
-            nextPromise = i + 1 < sentences.length ? fetchTtsBlob(sentences[i + 1], cfg.voice, cfg.rate) : null;
+            nextPromise = i + 1 < sentences.length ? fetchTtsBlob(sentences[i + 1], cfg) : null;
 
-            var blob = await currentBlobPromise;
+            var fetched = await currentBlobPromise;
             if (token !== turnTokenRef.current) return;
+            var blob = fetched && fetched.blob ? fetched.blob : null;
+            var engineTag = fetched && fetched.engine ? fetched.engine : "";
 
             if (blob && blob.size > 0) {
-              setTtsMode("Edge 免费神经音色");
+              setTtsMode(
+                engineTag === "qwen3-local"
+                  ? "本地 5090 · Qwen3-TTS 真人"
+                  : engineTag === "edge-fallback"
+                    ? "Edge（本地未启动已回退）"
+                    : "Edge 免费神经音色"
+              );
               var ok = await playAudioBlob(blob, token);
               if (!ok && token === turnTokenRef.current) {
                 setTtsMode("浏览器离线朗读（回退）");
@@ -1902,9 +1993,20 @@ window.__ModuleLoader__.load({
         stopAudioPlayback();
         try {
           var cfg = configRef.current;
-          var blob = await fetchTtsBlob("你好，我是你的自由语音助手，现在可以在普通对话里边出字边朗读，也能随时开口打断我。", cfg.voice, cfg.rate);
+          var fetched = await fetchTtsBlob(
+            "你好呀，我是你的自由语音助手，现在可以在普通对话里边出字边朗读，也能随时开口打断我。",
+            cfg
+          );
+          var blob = fetched && fetched.blob ? fetched.blob : null;
+          var engineTag = fetched && fetched.engine ? fetched.engine : "";
           if (blob && blob.size > 0) {
-            setTtsMode("Edge 免费神经音色");
+            setTtsMode(
+              engineTag === "qwen3-local"
+                ? "本地 5090 · Qwen3-TTS 真人"
+                : engineTag === "edge-fallback"
+                  ? "Edge（本地未启动已回退）"
+                  : "Edge 免费神经音色"
+            );
             var ok = await playAudioBlob(blob, token);
             if (!ok) {
               setTtsMode("浏览器离线朗读（回退）");
@@ -1923,6 +2025,24 @@ window.__ModuleLoader__.load({
         }
       }, [playAudioBlob, stopAudioPlayback]);
 
+      var handleUnloadLocalTts = useCallback(async () => {
+        setUnloading(true);
+        try {
+          var res = await fetch(API_BASE + "/api/local-tts/unload", { method: "POST" });
+          var data = await res.json();
+          if (data && data.ok) {
+            setNotice({ kind: "ok", text: "已释放本地 GPU Qwen3-TTS 显存（下次说话自动重新加载）。" });
+          } else {
+            setNotice({ kind: "warn", text: (data && data.error) || "释放显存失败" });
+          }
+          await fetchStatus();
+        } catch (err) {
+          setNotice({ kind: "bad", text: "释放显存请求失败：" + (err.message || err) });
+        } finally {
+          setUnloading(false);
+        }
+      }, [fetchStatus]);
+
       var handleSendDraft = useCallback(
         function (ev) {
           if (ev && ev.preventDefault) ev.preventDefault();
@@ -1936,8 +2056,13 @@ window.__ModuleLoader__.load({
 
       var meta = CALL_PHASE_META[phase] || CALL_PHASE_META.idle;
       var voices = status && status.voices && status.voices.length ? status.voices : FALLBACK_VOICES;
+      var qwenSpeakers =
+        status && status.qwenSpeakers && status.qwenSpeakers.length ? status.qwenSpeakers : FALLBACK_QWEN_SPEAKERS;
+      var localTtsStatus =
+        (status && status.localTtsStatus) || { reachable: false, loaded: false, detail: "检测中..." };
       var workspaces = (status && status.workspaces) || [];
       var cfg = (status && status.config) || configRef.current;
+      var isQwen = cfg.ttsEngine !== "edge";
       var asrStatus = (status && status.asrStatus) || { ready: false, mode: "unavailable", detail: "检测中..." };
       var hostReady = (status && status.hostReady) || { sessionController: false, workspaceRegistry: false };
       var orbScale = phase === "listening" ? 1 + level * 0.16 : phase === "speaking" ? 1.08 : 1;
@@ -1962,10 +2087,10 @@ window.__ModuleLoader__.load({
                   "span",
                   { className: "dfv-badge" },
                   h("span", { className: "dfv-dot " + (inCall ? "ok" : "off") }),
-                  inCall ? "通话中" : "v0.2.0"
+                  inCall ? "通话中" : "v0.3.0"
                 )
               ),
-              h("div", { className: "dfv-sub" }, "0 费用 · 0 显存 · 本地 SenseVoice 识别 + 自然神经音色 · 对话内流式朗读与开口打断")
+              h("div", { className: "dfv-sub" }, "本地 RTX 5090 Qwen3-TTS 真人音色 + Edge 免费音色无缝切换 · 闲置自动释放显存")
             ),
             h(
               "div",
@@ -1979,8 +2104,10 @@ window.__ModuleLoader__.load({
               h(
                 "span",
                 { className: "dfv-badge" },
-                h("span", { className: "dfv-dot ok" }),
-                "音色：" + ttsMode
+                h("span", { className: "dfv-dot " + (localTtsStatus.reachable ? "ok" : "warn") }),
+                localTtsStatus.reachable
+                  ? (localTtsStatus.loaded ? "5090 真人：运行中" : "5090 真人：待命(0显存)")
+                  : "5090 真人：未启动"
               ),
               h(
                 "span",
@@ -2129,7 +2256,7 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "dfv-field" },
-                h("label", { className: "dfv-label" }, "AI 说话音色"),
+                h("label", { className: "dfv-label" }, "语音引擎"),
                 h(
                   "div",
                   { className: "dfv-row-inline" },
@@ -2137,22 +2264,97 @@ window.__ModuleLoader__.load({
                     "select",
                     {
                       className: "dfv-select",
-                      value: cfg.voice,
+                      value: cfg.ttsEngine || "qwen3-local",
                       onChange: function (e) {
-                        updateConfig({ voice: e.target.value });
+                        updateConfig({ ttsEngine: e.target.value });
                       },
                     },
-                    voices.map(function (v) {
-                      return h("option", { key: v.id, value: v.id }, v.name + " · " + v.style);
-                    })
+                    h("option", { value: "qwen3-local" }, "本地 5090 · Qwen3-TTS 1.7B 真人音色（推荐）"),
+                    h("option", { value: "edge" }, "微软 Edge 免费神经音色（0 显存）")
                   ),
-                  h(
-                    "button",
-                    { className: "dfv-btn sm", disabled: auditioning, onClick: handleAudition },
-                    auditioning ? "播放中" : "试听"
-                  )
-                )
+                  localTtsStatus.loaded
+                    ? h(
+                        "button",
+                        { className: "dfv-btn sm warn", disabled: unloading, onClick: handleUnloadLocalTts },
+                        unloading ? "释放中" : "释放显存"
+                      )
+                    : null
+                ),
+                h("span", { className: "dfv-hint" }, localTtsStatus.detail)
               ),
+
+              isQwen
+                ? h(
+                    "div",
+                    null,
+                    h(
+                      "div",
+                      { className: "dfv-field" },
+                      h("label", { className: "dfv-label" }, "Qwen3-TTS 说话人"),
+                      h(
+                        "div",
+                        { className: "dfv-row-inline" },
+                        h(
+                          "select",
+                          {
+                            className: "dfv-select",
+                            value: cfg.qwenSpeaker || "Serena",
+                            onChange: function (e) {
+                              updateConfig({ qwenSpeaker: e.target.value });
+                            },
+                          },
+                          qwenSpeakers.map(function (v) {
+                            return h("option", { key: v.id, value: v.id }, v.name + " · " + v.style);
+                          })
+                        ),
+                        h(
+                          "button",
+                          { className: "dfv-btn sm", disabled: auditioning, onClick: handleAudition },
+                          auditioning ? "播放中" : "试听"
+                        )
+                      )
+                    ),
+                    h(
+                      "div",
+                      { className: "dfv-field" },
+                      h("label", { className: "dfv-label" }, "语气 / 口音提示词"),
+                      h("input", {
+                        className: "dfv-input",
+                        value: cfg.qwenInstruct || "",
+                        placeholder: "例如：用自然放松、像真人在面对面聊天的温和语气说",
+                        onChange: function (e) {
+                          updateConfig({ qwenInstruct: e.target.value });
+                        },
+                      })
+                    )
+                  )
+                : h(
+                    "div",
+                    { className: "dfv-field" },
+                    h("label", { className: "dfv-label" }, "AI 说话音色（Edge）"),
+                    h(
+                      "div",
+                      { className: "dfv-row-inline" },
+                      h(
+                        "select",
+                        {
+                          className: "dfv-select",
+                          value: cfg.voice,
+                          onChange: function (e) {
+                            updateConfig({ voice: e.target.value });
+                          },
+                        },
+                        voices.map(function (v) {
+                          return h("option", { key: v.id, value: v.id }, v.name + " · " + v.style);
+                        })
+                      ),
+                      h(
+                        "button",
+                        { className: "dfv-btn sm", disabled: auditioning, onClick: handleAudition },
+                        auditioning ? "播放中" : "试听"
+                      )
+                    )
+                  ),
 
               h(
                 "div",

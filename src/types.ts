@@ -2,6 +2,8 @@
  * dsh-free-voice 类型定义
  */
 
+export type TtsEngine = 'edge' | 'qwen3-local';
+
 export interface VoiceOption {
   id: string;
   name: string;
@@ -10,7 +12,19 @@ export interface VoiceOption {
   style: string;
 }
 
+export interface LocalTtsStatus {
+  reachable: boolean;
+  loaded: boolean;
+  engine: string;
+  vramUsedMb?: number;
+  detail: string;
+}
+
 export interface VoiceConfig {
+  ttsEngine: TtsEngine;
+  localTtsUrl: string;
+  qwenSpeaker: string;
+  qwenInstruct: string;
   voice: string;
   rate: string;
   silenceMs: number;
@@ -136,6 +150,8 @@ export interface VoiceStatusSnapshot {
   port: number;
   config: VoiceConfig;
   voices: VoiceOption[];
+  qwenSpeakers: VoiceOption[];
+  localTtsStatus: LocalTtsStatus;
   workspaces: WorkspaceOption[];
   activeSessionId: string | null;
   activeTurnRunning: boolean;

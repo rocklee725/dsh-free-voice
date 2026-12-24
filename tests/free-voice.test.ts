@@ -285,11 +285,25 @@ describe('VoiceControlServer HTTP API', () => {
     });
 
     const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const fakeWav = makeSilenceWav(240, 24000);
+    let localShouldFail = false;
+    const unloadSpy = vi.fn(async () => ({ ok: true }));
     const server = new VoiceControlServer({
       store,
       asr,
       session,
       synthesizeTts: async () => fakeMp3,
+      synthesizeLocalTts: async () => {
+        if (localShouldFail) throw new Error('local offline');
+        return { audio: fakeWav, contentType: 'audio/wav' };
+      },
+      probeLocalTts: async () => ({
+        reachable: true,
+        loaded: false,
+        engine: 'qwen3-tts-1.7b',
+        detail: '待命中',
+      }),
+      unloadLocalTts: unloadSpy,
     });
     const { url } = await server.start(0);
 
@@ -299,12 +313,24 @@ describe('VoiceControlServer HTTP API', () => {
       expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
 
       const health = await (await fetch(`${url}/api/health`)).json();
-      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.2.0' });
+      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.3.0' });
 
       const status = await (await fetch(`${url}/api/status`)).json();
       expect(status.hostReady.sessionController).toBe(true);
       expect(status.asrStatus.ready).toBe(true);
       expect(status.voices.length).toBeGreaterThanOrEqual(5);
+      expect(status.qwenSpeakers.length).toBeGreaterThanOrEqual(5);
+      expect(status.localTtsStatus.reachable).toBe(true);
+
+      // 非 loopback 地址必须被拒绝并保留默认值
+      const badUrlRes = await (
+        await fetch(`${url}/api/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ localTtsUrl: 'http://evil.example.com:4322' }),
+        })
+      ).json();
+      expect(badUrlRes.status.config.localTtsUrl).toBe('http://127.0.0.1:4322');
 
       const cfgRes = await (
         await fetch(`${url}/api/config`, {
@@ -326,15 +352,42 @@ describe('VoiceControlServer HTTP API', () => {
       ).json();
       expect(asrRes).toMatchObject({ ok: true, text: '你好呀', mode: 'dsh-speech-to-text' });
 
-      const ttsRes = await fetch(`${url}/api/tts`, {
+      // 默认 qwen3-local 路由返回 WAV
+      const qwenTtsRes = await fetch(`${url}/api/tts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '测试语音' }),
+        body: JSON.stringify({ text: '测试本地真人语音' }),
       });
-      expect(ttsRes.status).toBe(200);
-      expect(ttsRes.headers.get('content-type')).toBe('audio/mpeg');
-      const ttsBytes = Buffer.from(await ttsRes.arrayBuffer());
-      expect(ttsBytes.equals(fakeMp3)).toBe(true);
+      expect(qwenTtsRes.status).toBe(200);
+      expect(qwenTtsRes.headers.get('content-type')).toBe('audio/wav');
+      expect(qwenTtsRes.headers.get('x-tts-engine')).toBe('qwen3-local');
+      expect(Buffer.from(await qwenTtsRes.arrayBuffer()).equals(fakeWav)).toBe(true);
+
+      // 本地 Qwen3 失败时自动无感回退 Edge MP3
+      localShouldFail = true;
+      const fbTtsRes = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '测试自动回退' }),
+      });
+      expect(fbTtsRes.status).toBe(200);
+      expect(fbTtsRes.headers.get('content-type')).toBe('audio/mpeg');
+      expect(fbTtsRes.headers.get('x-tts-engine')).toBe('edge-fallback');
+      expect(Buffer.from(await fbTtsRes.arrayBuffer()).equals(fakeMp3)).toBe(true);
+
+      // 显式指定 edge 引擎
+      const edgeTtsRes = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '测试 Edge', engine: 'edge' }),
+      });
+      expect(edgeTtsRes.status).toBe(200);
+      expect(edgeTtsRes.headers.get('x-tts-engine')).toBe('edge');
+
+      // 显存释放端点
+      const unloadRes = await (await fetch(`${url}/api/local-tts/unload`, { method: 'POST' })).json();
+      expect(unloadRes.ok).toBe(true);
+      expect(unloadSpy).toHaveBeenCalledTimes(1);
 
       const chatRes = await (
         await fetch(`${url}/api/chat`, {
