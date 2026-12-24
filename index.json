@@ -1,0 +1,68 @@
+{
+  "format": 1,
+  "title": {
+    "en": "DSH Free Voice Index",
+    "zh": "DSH 自由语音插件源"
+  },
+  "description": {
+    "en": "Free, zero-VRAM hands-free voice conversation plugin for DeepSeek Harness with local SenseVoice ASR, Edge Neural TTS, and barge-in.",
+    "zh": "免费、0 显存的 DSH 自由语音通话插件：本地离线 SenseVoice 识别 + 微软 Edge 自然神经音色，支持免按键对话与开口打断。"
+  },
+  "metadata": {
+    "categories": {
+      "utilities": {
+        "title": {
+          "en": "Utilities",
+          "zh": "实用工具"
+        }
+      }
+    },
+    "labels": {
+      "voice-call": {
+        "title": {
+          "en": "Voice Call",
+          "zh": "自由语音"
+        }
+      }
+    }
+  },
+  "plugins": [
+    {
+      "name": "dsh-free-voice",
+      "title": {
+        "en": "Free Voice Call",
+        "zh": "自由语音"
+      },
+      "description": {
+        "en": "Talk to DeepSeek Harness hands-free like ChatGPT Voice Mode: VAD auto-send, barge-in interruption, offline SenseVoice ASR, and natural Edge TTS voices with zero VRAM usage.",
+        "zh": "像 ChatGPT 语音模式一样免按键直接和 DSH 自由对话：停顿自动发送、开口打断、本地离线 SenseVoice 听写 + 7 款自然中文神经音色，0 费用、0 显存。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgZmlsbD0ibm9uZSI+CiAgPHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTYiIGZpbGw9IiMxMzE0MTgiLz4KICA8cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iNTYiIGhlaWdodD0iNTYiIHJ4PSIxMyIgc3Ryb2tlPSJyZ2JhKDI1NSwyNTUsMjU1LDAuMTIpIiBzdHJva2Utd2lkdGg9IjEuNSIvPgogIDxyZWN0IHg9IjI1IiB5PSIxNCIgd2lkdGg9IjE0IiBoZWlnaHQ9IjI0IiByeD0iNyIgc3Ryb2tlPSIjMzhiZGY4IiBzdHJva2Utd2lkdGg9IjMiLz4KICA8cGF0aCBkPSJNMTggMzFhMTQgMTQgMCAwIDAgMjggMCIgc3Ryb2tlPSIjMzRkMzk5IiBzdHJva2Utd2lkdGg9IjMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxwYXRoIGQ9Ik0zMiA0NXY2TTI1IDUxaDE0IiBzdHJva2U9IiMzOGJkZjgiIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+Cjwvc3ZnPg==",
+      "author": "rocklee725",
+      "homepage": "https://github.com/rocklee725/dsh-free-voice",
+      "repository": {
+        "url": "https://github.com/rocklee725/dsh-free-voice"
+      },
+      "metadata": {
+        "category": "utilities",
+        "labels": [
+          "voice-call"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1798076094,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/rocklee725/dsh-free-voice",
+            "commit": "93ad4a4fd9150bf80382af25bc93152dc714882d"
+          },
+          "engines": {
+            "dsh": ">=0.2.1-rc.1"
+          }
+        }
+      ]
+    }
+  ]
+}
