@@ -1,0 +1,461 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import * as vm from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  cleanForSpeech,
+  extractAssistantText,
+  generateSecMsGecV2,
+  LocalAsrEngine,
+  normalizeRate,
+  parseWavPcm16,
+  sanitizeConfigPatch,
+  splitSpokenSentences,
+  stripSenseVoiceTags,
+  VoiceControlServer,
+  VoiceSessionController,
+  VoiceStore,
+  DEFAULT_CONFIG,
+  ALLOWED_VOICE_IDS,
+  type SessionControllerLike,
+  type SpeechToTextLike,
+  type WorkspaceRegistryLike,
+} from '../src/index.js';
+
+function makeSilenceWav(samples = 320, sampleRate = 16000): Buffer {
+  const buf = Buffer.alloc(44 + samples * 2);
+  buf.write('RIFF', 0, 'ascii');
+  buf.writeUInt32LE(36 + samples * 2, 4);
+  buf.write('WAVE', 8, 'ascii');
+  buf.write('fmt ', 12, 'ascii');
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36, 'ascii');
+  buf.writeUInt32LE(samples * 2, 40);
+  return buf;
+}
+
+const tempDirs: string[] = [];
+function mkTempDir(): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'dfv-test-'));
+  tempDirs.push(d);
+  return d;
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    const d = tempDirs.pop();
+    if (d && fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe('Edge TTS DRM & speech text utilities', () => {
+  it('generates deterministic v2 Sec-MS-GEC token in CS64-SHA256 format', () => {
+    const t1 = generateSecMsGecV2(1735000000);
+    const t2 = generateSecMsGecV2(1735000010); // same 5-min bucket
+    const t3 = generateSecMsGecV2(1735000400); // next bucket
+    expect(t1).toMatch(/^[0-9A-F]{16}-[0-9A-F]{64}$/);
+    expect(t1).toBe(t2);
+    expect(t1).not.toBe(t3);
+  });
+
+  it('cleans markdown and fenced code blocks for natural speech', () => {
+    const md = [
+      '# 标题说明',
+      '请运行 **测试** 命令 `npm test`，详见 [官方文档](https://example.com/docs)。',
+      '```ts',
+      'const secret = 123;',
+      '```',
+      '然后打开 https://example.org 查看。',
+    ].join('\n');
+    const cleaned = cleanForSpeech(md);
+    expect(cleaned).not.toContain('```');
+    expect(cleaned).not.toContain('const secret');
+    expect(cleaned).not.toContain('**');
+    expect(cleaned).toContain('相关代码已显示在文字记录中');
+    expect(cleaned).toContain('官方文档');
+    expect(cleaned).toContain('网页链接');
+  });
+
+  it('splits spoken sentences with fast chunk caps', () => {
+    const text = '你好！今天天气真不错。我可以帮你写代码、查资料，也可以陪你聊天，而且支持随时开口打断。还有什么需要吗？';
+    const parts = splitSpokenSentences(text, 28);
+    expect(parts.length).toBeGreaterThanOrEqual(2);
+    for (const p of parts) {
+      expect(p.length).toBeLessThanOrEqual(28);
+    }
+  });
+});
+
+describe('Store & config validation', () => {
+  it('normalizes and clamps voice settings', () => {
+    expect(normalizeRate('+20%')).toBe('+20%');
+    expect(normalizeRate('-90%')).toBe('-50%');
+    expect(normalizeRate('150%')).toBe('+100%');
+    expect(normalizeRate('invalid', '+5%')).toBe('+5%');
+
+    const patched = sanitizeConfigPatch(
+      DEFAULT_CONFIG,
+      {
+        voice: 'unknown-voice',
+        silenceMs: 100,
+        vadThreshold: 0.9,
+        bargeInEnabled: false,
+      },
+      ALLOWED_VOICE_IDS
+    );
+    expect(patched.voice).toBe(DEFAULT_CONFIG.voice);
+    expect(patched.silenceMs).toBe(500);
+    expect(patched.vadThreshold).toBe(0.12);
+    expect(patched.bargeInEnabled).toBe(false);
+  });
+
+  it('persists config atomically', () => {
+    const dir = mkTempDir();
+    const s1 = new VoiceStore(dir, ALLOWED_VOICE_IDS);
+    s1.updateConfig({ voice: 'zh-CN-YunxiNeural', silenceMs: 1800 }, ALLOWED_VOICE_IDS);
+
+    const s2 = new VoiceStore(dir, ALLOWED_VOICE_IDS);
+    expect(s2.getConfig().voice).toBe('zh-CN-YunxiNeural');
+    expect(s2.getConfig().silenceMs).toBe(1800);
+  });
+});
+
+describe('LocalAsrEngine', () => {
+  it('parses PCM16 WAV and strips SenseVoice tags', () => {
+    const wav = makeSilenceWav(400, 16000);
+    const parsed = parseWavPcm16(wav);
+    expect(parsed.sampleRate).toBe(16000);
+    expect(parsed.samples.length).toBe(400);
+    expect(stripSenseVoiceTags('<|zh|><|NEUTRAL|><|Speech|><|withitn|>你好世界')).toBe('你好世界');
+    expect(() => parseWavPcm16(Buffer.from('bad'))).toThrow();
+  });
+
+  it('prioritizes DSH host speechToText when ready', async () => {
+    const mockHost: SpeechToTextLike = {
+      snapshot: () => ({
+        providers: [
+          {
+            id: 'sensevoice-local',
+            location: 'host-local',
+            preparation: { phase: 'ready' },
+          },
+        ],
+      }),
+      resolve: vi.fn((req) => ({ resolved: true, req })),
+      transcribe: vi.fn(async () => ({ text: '<|zh|>帮我查一下今天的日程' })),
+    };
+
+    const asr = new LocalAsrEngine();
+    asr.setHostSpeechToText(mockHost);
+    expect(asr.getStatus()).toEqual({
+      ready: true,
+      mode: 'dsh-speech-to-text',
+      detail: expect.stringContaining('sensevoice-local'),
+    });
+
+    const res = await asr.transcribeWav(makeSilenceWav(320));
+    expect(res.mode).toBe('dsh-speech-to-text');
+    expect(res.text).toBe('帮我查一下今天的日程');
+    expect(mockHost.resolve).toHaveBeenCalledTimes(1);
+    expect(mockHost.transcribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports clear unavailable status when model dir is missing', () => {
+    const prevDir = process.env.DSH_FREE_VOICE_MODEL_DIR;
+    process.env.DSH_FREE_VOICE_MODEL_DIR = path.join(mkTempDir(), 'nonexistent');
+    try {
+      const asr = new LocalAsrEngine();
+      const status = asr.getStatus();
+      expect(status.ready).toBe(false);
+      expect(status.mode).toBe('unavailable');
+      expect(status.detail).toContain('语音输入');
+    } finally {
+      if (prevDir === undefined) delete process.env.DSH_FREE_VOICE_MODEL_DIR;
+      else process.env.DSH_FREE_VOICE_MODEL_DIR = prevDir;
+    }
+  });
+});
+
+describe('VoiceSessionController', () => {
+  it('filters reasoning blocks, adds voice style hint, and supports cancel', async () => {
+    const promptSpy = vi.fn(async () => ({}));
+    const cancelSpy = vi.fn(async () => ({}));
+    const ctrl: SessionControllerLike = {
+      create: vi.fn(async () => ({ sessionId: 'sess-1' })),
+      state: vi.fn(async () => ({ cursor: 3 })),
+      prompt: promptSpy,
+      wait: vi.fn(async () => ({
+        reason: 'idle',
+        output: {
+          records: [
+            {
+              event: {
+                seq: 4,
+                type: 'assistant/message',
+                data: {
+                  message: {
+                    content: [
+                      { type: 'reasoning', text: 'internal thoughts should not be spoken' },
+                      { type: 'text', text: '你好！我已经准备好了，随时开始聊吧。' },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      })),
+      cancel: cancelSpy,
+    };
+    const ws: WorkspaceRegistryLike = {
+      list: () => [{ id: 'ws-1', title: '默认工作区', path: '/tmp/ws' }],
+    };
+
+    expect(
+      extractAssistantText([
+        {
+          event: {
+            seq: 1,
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'reasoning', text: 'secret' }, { type: 'text', text: '可见回复' }] } },
+          },
+        },
+      ])
+    ).toBe('可见回复');
+
+    const sc = new VoiceSessionController();
+    sc.setSessionController(ctrl);
+    sc.setWorkspaceRegistry(ws);
+
+    const turn = await sc.runVoiceTurn({ text: '在吗', voicePromptStyle: true });
+    expect(turn.status).toBe('completed');
+    expect(turn.sessionId).toBe('sess-1');
+    expect(turn.replyText).toBe('你好！我已经准备好了，随时开始聊吧。');
+    expect(turn.replyText).not.toContain('internal thoughts');
+    expect(turn.sentences.length).toBeGreaterThan(0);
+
+    const sentText = (promptSpy.mock.calls[0] as unknown as [{ content: Array<{ text: string }> }])[0].content[0].text;
+    expect(sentText).toContain('语音通话模式');
+    expect(sentText).toContain('在吗');
+
+    await sc.cancelActiveTurn('sess-1');
+    expect(cancelSpy).toHaveBeenCalledWith({ sessionId: 'sess-1' });
+  });
+});
+
+describe('VoiceControlServer HTTP API', () => {
+  it('serves health, status, config, asr, tts, chat, cancel, session/new and CORS', async () => {
+    const dir = mkTempDir();
+    const store = new VoiceStore(dir, ALLOWED_VOICE_IDS);
+    const asr = new LocalAsrEngine();
+    asr.setHostSpeechToText({
+      snapshot: () => ({ providers: [{ id: 'local-sv', location: 'host-local', preparation: { phase: 'ready' } }] }),
+      resolve: () => ({}),
+      transcribe: async () => ({ text: '你好呀' }),
+    });
+
+    const session = new VoiceSessionController();
+    const cancelSpy = vi.fn(async () => ({}));
+    session.setSessionController({
+      create: async () => ({ sessionId: 'voice-sess-99' }),
+      state: async () => ({ cursor: 0 }),
+      prompt: async () => ({}),
+      wait: async () => ({
+        reason: 'idle',
+        output: {
+          records: [
+            {
+              event: {
+                seq: 1,
+                type: 'assistant/message',
+                data: { message: { content: '收到，我在听！' } },
+              },
+            },
+          ],
+        },
+      }),
+      cancel: cancelSpy,
+    });
+
+    const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const server = new VoiceControlServer({
+      store,
+      asr,
+      session,
+      synthesizeTts: async () => fakeMp3,
+    });
+    const { url } = await server.start(0);
+
+    try {
+      const optRes = await fetch(`${url}/api/health`, { method: 'OPTIONS' });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
+
+      const health = await (await fetch(`${url}/api/health`)).json();
+      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.1.0' });
+
+      const status = await (await fetch(`${url}/api/status`)).json();
+      expect(status.hostReady.sessionController).toBe(true);
+      expect(status.asrStatus.ready).toBe(true);
+      expect(status.voices.length).toBeGreaterThanOrEqual(5);
+
+      const cfgRes = await (
+        await fetch(`${url}/api/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ voice: 'zh-CN-YunxiNeural', silenceMs: 1500 }),
+        })
+      ).json();
+      expect(cfgRes.ok).toBe(true);
+      expect(cfgRes.status.config.voice).toBe('zh-CN-YunxiNeural');
+      expect(cfgRes.status.config.silenceMs).toBe(1500);
+
+      const asrRes = await (
+        await fetch(`${url}/api/asr`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: makeSilenceWav(320),
+        })
+      ).json();
+      expect(asrRes).toMatchObject({ ok: true, text: '你好呀', mode: 'dsh-speech-to-text' });
+
+      const ttsRes = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '测试语音' }),
+      });
+      expect(ttsRes.status).toBe(200);
+      expect(ttsRes.headers.get('content-type')).toBe('audio/mpeg');
+      const ttsBytes = Buffer.from(await ttsRes.arrayBuffer());
+      expect(ttsBytes.equals(fakeMp3)).toBe(true);
+
+      const chatRes = await (
+        await fetch(`${url}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: '在吗' }),
+        })
+      ).json();
+      expect(chatRes.ok).toBe(true);
+      expect(chatRes.sessionId).toBe('voice-sess-99');
+      expect(chatRes.replyText).toBe('收到，我在听！');
+      expect(chatRes.sentences).toEqual(['收到，我在听！']);
+
+      const cancelRes = await (
+        await fetch(`${url}/api/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: 'voice-sess-99' }),
+        })
+      ).json();
+      expect(cancelRes.ok).toBe(true);
+      expect(cancelSpy).toHaveBeenCalledWith({ sessionId: 'voice-sess-99' });
+
+      const newSessRes = await (await fetch(`${url}/api/session/new`, { method: 'POST' })).json();
+      expect(newSessRes).toEqual({ ok: true, activeSessionId: null });
+    } finally {
+      await server.stop();
+    }
+  });
+});
+
+describe('client.js bundle & manifest checks', () => {
+  it('registers all 3 official DSH UI slots and exports WAV helpers', () => {
+    const clientPath = path.resolve(__dirname, '../client.js');
+    const code = fs.readFileSync(clientPath, 'utf8');
+    let loaded: { id: string; factory: (req: (m: string) => unknown) => Record<string, unknown> } | null = null;
+
+    const sandbox = {
+      window: {
+        __ModuleLoader__: {
+          load(def: { id: string; factory: (req: (m: string) => unknown) => Record<string, unknown> }) {
+            loaded = def;
+          },
+        },
+      },
+      console,
+      Date,
+      Math,
+      JSON,
+      ArrayBuffer,
+      DataView,
+      Float32Array,
+      Blob,
+    };
+
+    vm.runInNewContext(code, sandbox, { filename: 'client.js' });
+    expect(loaded).not.toBeNull();
+    expect(loaded!.id).toBe('dsh-free-voice');
+
+    const fakeReact = {
+      createElement: () => ({}),
+      useState: (v: unknown) => [v, () => {}],
+      useEffect: () => {},
+      useRef: (v: unknown) => ({ current: v }),
+      useCallback: (fn: unknown) => fn,
+    };
+    const mod = loaded!.factory((id: string) => {
+      if (id === 'react') return fakeReact;
+      throw new Error(`Unexpected require: ${id}`);
+    });
+
+    const registered: Array<{ name: string; key?: string; id?: string; label?: string }> = [];
+    const fakeSlots = {
+      inject: (_slotName: string, fn: () => unknown) => fn(),
+      register: (meta: { name: string; key?: string; id?: string; label?: string }) => {
+        registered.push(meta);
+        return () => {};
+      },
+    };
+    (mod.apply as (ctx: { get: (k: string) => unknown }) => void)({
+      get: (k: string) => (k === 'slots' ? fakeSlots : undefined),
+    });
+
+    expect(registered).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'sidebar.panellist', id: 'dsh-free-voice', label: '自由语音' }),
+        expect.objectContaining({ name: 'main', key: 'dsh-free-voice' }),
+        expect.objectContaining({ name: 'plugins.bundle.config', key: 'dsh-free-voice' }),
+      ])
+    );
+
+    const ds = (mod.downsampleTo16k as (a: Float32Array, sr: number) => Float32Array)(
+      new Float32Array(4800),
+      48000
+    );
+    expect(ds.length).toBe(1600);
+  });
+
+  it('has clean package.json, cordis.patch.yml, and zero hardcoded local paths', () => {
+    const root = path.resolve(__dirname, '..');
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+    expect(pkg.name).toBe('dsh-free-voice');
+    expect(pkg.dependencies).toEqual({});
+    expect(pkg.dsh?.bundle?.patch).toBe('./cordis.patch.yml');
+
+    const patch = fs.readFileSync(path.join(root, 'cordis.patch.yml'), 'utf8');
+    expect(patch).toContain('id: dsh-free-voice');
+    expect(patch).toContain('port: 4321');
+
+    const filesToScan = [
+      'package.json',
+      'cordis.patch.yml',
+      'client.js',
+      'README.md',
+      'scripts/update-market-index.mjs',
+      ...fs.readdirSync(path.join(root, 'src')).map((f) => `src/${f}`),
+    ];
+    for (const rel of filesToScan) {
+      const content = fs.readFileSync(path.join(root, rel), 'utf8');
+      expect(content).not.toMatch(/C:\\Users\\lee/i);
+      expect(content).not.toMatch(/F:\\DeepSeek Harness/i);
+    }
+  });
+});

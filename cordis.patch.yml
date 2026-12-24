@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-free-voice
+      name: dsh-free-voice
+      config:
+        autoStart: true
+        port: 4321

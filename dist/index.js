@@ -1,0 +1,58 @@
+/**
+ * DeepSeek Harness 独立插件：自由语音通话（dsh-free-voice）
+ * - 零费用、零显存：本地离线 SenseVoice INT8 + Microsoft Edge 免费神经音色
+ * - 不声明强制 inject，确保在任何 DSH 配置下都能安全激活
+ * - 可选服务通过 subCtx.effect 动态绑定，确保热重载干净卸载
+ */
+import { LocalAsrEngine, parseWavPcm16, stripSenseVoiceTags } from './asr.js';
+import { ALLOWED_VOICE_IDS, cleanForSpeech, generateSecMsGecV2, splitSpokenSentences, synthesizeEdgeTts, VOICE_PRESETS, } from './edge-tts.js';
+import { PLUGIN_VERSION, VoiceControlServer } from './server.js';
+import { DEFAULT_CONFIG, DEFAULT_VOICE_ID, normalizeRate, resolveDataDir, sanitizeConfigPatch, VoiceStore, } from './store.js';
+import { extractAssistantText, VoiceSessionController } from './voice-session.js';
+export const name = 'dsh-free-voice';
+function bindOptional(ctx, serviceName, onReady) {
+    const direct = (typeof ctx.get === 'function' ? ctx.get(serviceName) : ctx[serviceName]);
+    if (direct) {
+        ctx.effect(() => onReady(direct), `dsh-free-voice:bind:${serviceName}`);
+        return;
+    }
+    if (typeof ctx.inject === 'function') {
+        ctx.inject([serviceName], (subCtx) => {
+            const svc = (typeof subCtx.get === 'function' ? subCtx.get(serviceName) : subCtx[serviceName]);
+            if (!svc)
+                return;
+            subCtx.effect(() => onReady(svc), `dsh-free-voice:bind:${serviceName}`);
+        });
+    }
+}
+export function apply(ctx, config = {}) {
+    const store = new VoiceStore(config.dataDir, ALLOWED_VOICE_IDS);
+    const asr = new LocalAsrEngine();
+    const session = new VoiceSessionController();
+    const server = new VoiceControlServer({ store, asr, session });
+    bindOptional(ctx, 'sessionController', (ctrl) => {
+        session.setSessionController(ctrl);
+        return () => session.setSessionController(undefined);
+    });
+    bindOptional(ctx, 'workspaceRegistry', (reg) => {
+        session.setWorkspaceRegistry(reg);
+        return () => session.setWorkspaceRegistry(undefined);
+    });
+    bindOptional(ctx, 'speechToText', (svc) => {
+        asr.setHostSpeechToText(svc);
+        return () => asr.setHostSpeechToText(undefined);
+    });
+    ctx.effect(() => {
+        if (config.autoStart !== false) {
+            server.start(config.port ?? 4321).catch((err) => {
+                console.warn('[dsh-free-voice] 本地语音服务启动失败:', err instanceof Error ? err.message : err);
+            });
+        }
+        return async () => {
+            await session.cancelActiveTurn();
+            await server.stop();
+        };
+    }, 'dsh-free-voice:server');
+}
+export { ALLOWED_VOICE_IDS, DEFAULT_CONFIG, DEFAULT_VOICE_ID, LocalAsrEngine, PLUGIN_VERSION, VOICE_PRESETS, VoiceControlServer, VoiceSessionController, VoiceStore, cleanForSpeech, extractAssistantText, generateSecMsGecV2, normalizeRate, parseWavPcm16, resolveDataDir, sanitizeConfigPatch, splitSpokenSentences, stripSenseVoiceTags, synthesizeEdgeTts, };
+//# sourceMappingURL=index.js.map

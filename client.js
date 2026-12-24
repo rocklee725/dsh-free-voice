@@ -1,0 +1,1334 @@
+/**
+ * DSH 自由语音通话 浏览器半侧控制面板（dsh-free-voice）
+ * 挂载位置：
+ *   - sidebar.panellist（左侧导航栏「自由语音」）
+ *   - main（主工作区完整通话台）
+ *   - plugins.bundle.config（「插件 → 已安装 → dsh-free-voice」设置页）
+ *
+ * 特性：
+ *   - 免按键自由连续对话（Energy VAD + 350ms 前置缓冲，说完停顿自动发送）
+ *   - 开口打断（Barge-in）：AI 思考/朗读时持续开口说话即刻停播、取消任务并重新聆听
+ *   - 逐句流水线 TTS 播放（预取下一句），断网自动回退浏览器 speechSynthesis
+ */
+window.__ModuleLoader__.load({
+  id: "dsh-free-voice",
+  factory: function (require) {
+    var module = { exports: {} };
+    var exports = module.exports;
+    var React = require("react");
+    var h = React.createElement;
+    var useState = React.useState;
+    var useEffect = React.useEffect;
+    var useRef = React.useRef;
+    var useCallback = React.useCallback;
+
+    var API_BASE = "http://127.0.0.1:4321";
+    var STYLE_ID = "dsh-free-voice-styles";
+    var TARGET_SAMPLE_RATE = 16000;
+    var PRE_ROLL_MAX_FRAMES = 4; // ~340ms @ 4096/48kHz
+    var SPEECH_START_FRAMES = 2; // ~170ms
+    var BARGE_IN_FRAMES = 4; // ~340ms 持续开口才触发打断，防止回声误触
+    var MIN_UTTERANCE_SECONDS = 0.28;
+    var MAX_UTTERANCE_SECONDS = 45;
+
+    var CALL_PHASE_META = {
+      idle: { label: "未开始通话", sub: "点击下方按钮，像打电话一样直接和 DSH 聊" },
+      listening: { label: "正在聆听", sub: "请直接开口说话，停顿后会自动发送" },
+      recognizing: { label: "本地识别中", sub: "SenseVoice 离线转写中（0 费用 / 0 显存）" },
+      thinking: { label: "DSH 思考中", sub: "正在生成口语化回复，随时开口可打断" },
+      speaking: { label: "正在回答", sub: "自然朗读中，直接开口说话即可打断" },
+    };
+
+    var FALLBACK_VOICES = [
+      { id: "zh-CN-XiaoxiaoNeural", name: "晓晓", style: "温暖自然女声（推荐）" },
+      { id: "zh-CN-YunxiNeural", name: "云希", style: "阳光青年男声" },
+      { id: "zh-CN-XiaoyiNeural", name: "晓伊", style: "温柔活泼女声" },
+      { id: "zh-CN-YunjianNeural", name: "云健", style: "沉稳播音男声" },
+      { id: "zh-CN-YunyangNeural", name: "云扬", style: "清晰新闻男声" },
+      { id: "zh-CN-liaoning-XiaobeiNeural", name: "晓北", style: "东北风趣女声" },
+      { id: "zh-CN-shaanxi-XiaoniNeural", name: "晓妮", style: "陕西特色女声" },
+    ];
+
+    var SCOPED_CSS = [
+      ".dfv-root{--dfv-bg:#0d0e11;--dfv-surface:#131418;--dfv-card:#181a20;--dfv-line:rgba(255,255,255,.08);--dfv-line-strong:rgba(255,255,255,.15);--dfv-text:#f3f4f6;--dfv-sec:#9ca3af;--dfv-muted:#6b7280;--dfv-ok:#10b981;--dfv-warn:#f59e0b;--dfv-danger:#ef4444;--dfv-accent:#38bdf8;--dfv-indigo:#818cf8;color-scheme:dark;min-height:100%;background:var(--dfv-bg);color:var(--dfv-text);font:400 14px/1.5 -apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;overflow-y:auto;}",
+      ".dfv-root,.dfv-root *,.dfv-root *::before,.dfv-root *::after{box-sizing:border-box;}",
+      ".dfv-shell{max-width:1120px;margin:0 auto;padding:24px 28px 44px;display:grid;gap:18px;}",
+      ".dfv-header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;padding-bottom:16px;border-bottom:1px solid var(--dfv-line);}",
+      ".dfv-title-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}",
+      ".dfv-title{margin:0;font-size:21px;font-weight:650;letter-spacing:-.01em;}",
+      ".dfv-sub{font-size:12px;color:var(--dfv-muted);margin-top:3px;}",
+      ".dfv-badges{display:flex;align-items:center;flex-wrap:wrap;gap:8px;}",
+      ".dfv-badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--dfv-line);background:var(--dfv-surface);font-size:11.5px;color:var(--dfv-sec);white-space:nowrap;}",
+      ".dfv-dot{width:7px;height:7px;border-radius:50%;display:inline-block;flex-shrink:0;}",
+      ".dfv-dot.ok{background:var(--dfv-ok);}.dfv-dot.warn{background:var(--dfv-warn);}.dfv-dot.bad{background:var(--dfv-danger);}.dfv-dot.off{background:var(--dfv-muted);}",
+      ".dfv-grid{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(300px,.85fr);gap:18px;align-items:start;}",
+      ".dfv-card{background:var(--dfv-card);border:1px solid var(--dfv-line);border-radius:14px;padding:18px 20px;}",
+      ".dfv-stage{display:flex;flex-direction:column;align-items:center;text-align:center;padding:28px 20px 22px;background:radial-gradient(circle at 50% 38%,rgba(56,189,248,.11),rgba(24,26,32,0) 64%),var(--dfv-card);}",
+      ".dfv-orb-wrap{position:relative;width:148px;height:148px;display:flex;align-items:center;justify-content:center;margin-bottom:18px;}",
+      ".dfv-orb-ring{position:absolute;inset:0;border-radius:50%;border:1px solid rgba(56,189,248,.2);transition:transform .14s ease,opacity .2s ease;}",
+      ".dfv-orb{width:108px;height:108px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 35% 30%,#38bdf8,#1d4ed8 65%,#111827);box-shadow:0 0 32px rgba(56,189,248,.26);transition:transform .12s ease,background .3s ease,box-shadow .3s ease;}",
+      ".dfv-orb.idle{background:radial-gradient(circle at 35% 30%,#4b5563,#1f2937 70%,#111827);box-shadow:0 0 18px rgba(148,163,184,.12);}",
+      ".dfv-orb.listening{background:radial-gradient(circle at 35% 30%,#34d399,#059669 65%,#064e3b);box-shadow:0 0 36px rgba(16,185,129,.35);}",
+      ".dfv-orb.recognizing{background:radial-gradient(circle at 35% 30%,#fbbf24,#d97706 68%,#78350f);box-shadow:0 0 34px rgba(245,158,11,.34);}",
+      ".dfv-orb.thinking{background:radial-gradient(circle at 35% 30%,#a78bfa,#6366f1 68%,#312e81);box-shadow:0 0 38px rgba(129,140,248,.38);}",
+      ".dfv-orb.speaking{background:radial-gradient(circle at 35% 30%,#38bdf8,#0284c7 65%,#0c4a6e);box-shadow:0 0 42px rgba(56,189,248,.46);}",
+      ".dfv-phase-label{font-size:18px;font-weight:650;color:var(--dfv-text);margin:0 0 4px;}",
+      ".dfv-phase-sub{font-size:12.5px;color:var(--dfv-sec);margin:0 0 14px;}",
+      ".dfv-meter{width:220px;height:6px;border-radius:999px;background:rgba(255,255,255,.08);overflow:hidden;margin-bottom:18px;}",
+      ".dfv-meter-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#10b981,#38bdf8);transition:width .08s linear;}",
+      ".dfv-btn-row{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:10px;}",
+      ".dfv-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:36px;padding:7px 15px;border-radius:999px;border:1px solid var(--dfv-line-strong);background:var(--dfv-surface);color:var(--dfv-text);font-size:13px;font-weight:600;cursor:pointer;white-space:nowrap;transition:background .15s ease,border-color .15s ease;}",
+      ".dfv-btn:hover:not(:disabled){background:#1f232c;border-color:rgba(255,255,255,.24);}",
+      ".dfv-btn:disabled{opacity:.48;cursor:not-allowed;}",
+      ".dfv-btn.hero{min-height:44px;padding:10px 26px;font-size:14.5px;background:var(--dfv-text);color:#0d0e11;border-color:transparent;}",
+      ".dfv-btn.hero:hover:not(:disabled){background:#e5e7eb;}",
+      ".dfv-btn.danger{background:rgba(239,68,68,.16);color:#f87171;border-color:rgba(239,68,68,.4);}",
+      ".dfv-btn.danger:hover:not(:disabled){background:rgba(239,68,68,.24);}",
+      ".dfv-btn.warn{background:rgba(245,158,11,.15);color:#fbbf24;border-color:rgba(245,158,11,.36);}",
+      ".dfv-btn.sm{min-height:30px;padding:4px 12px;font-size:12px;}",
+      ".dfv-banner{padding:10px 14px;border-radius:10px;font-size:12.5px;border:1px solid var(--dfv-line);background:var(--dfv-surface);color:var(--dfv-sec);}",
+      ".dfv-banner.bad{border-color:rgba(239,68,68,.38);background:rgba(239,68,68,.1);color:#fca5a5;}",
+      ".dfv-banner.warn{border-color:rgba(245,158,11,.38);background:rgba(245,158,11,.1);color:#fcd34d;}",
+      ".dfv-banner.ok{border-color:rgba(16,185,129,.35);background:rgba(16,185,129,.1);color:#6ee7b7;}",
+      ".dfv-sec-title{margin:0 0 12px;font-size:14.5px;font-weight:650;display:flex;align-items:center;justify-content:space-between;gap:8px;}",
+      ".dfv-transcript{max-height:360px;min-height:190px;overflow-y:auto;display:grid;gap:10px;padding-right:4px;}",
+      ".dfv-msg{padding:10px 13px;border-radius:12px;font-size:13.5px;line-height:1.55;white-space:pre-wrap;word-break:break-word;}",
+      ".dfv-msg.user{background:rgba(56,189,248,.11);border:1px solid rgba(56,189,248,.22);margin-left:28px;}",
+      ".dfv-msg.assistant{background:var(--dfv-surface);border:1px solid var(--dfv-line);margin-right:28px;}",
+      ".dfv-msg-meta{font-size:11px;color:var(--dfv-muted);margin-bottom:4px;display:flex;gap:8px;align-items:center;}",
+      ".dfv-empty{text-align:center;color:var(--dfv-muted);font-size:12.5px;padding:34px 10px;}",
+      ".dfv-compose{display:flex;gap:8px;margin-top:12px;}",
+      ".dfv-input,.dfv-select{width:100%;height:36px;border-radius:9px;border:1px solid var(--dfv-line-strong);background:var(--dfv-bg);color:var(--dfv-text);padding:0 11px;font-size:13px;}",
+      ".dfv-input:focus,.dfv-select:focus{outline:none;border-color:var(--dfv-accent);}",
+      ".dfv-field{display:flex;flex-direction:column;gap:6px;margin-bottom:13px;}",
+      ".dfv-label{font-size:12.5px;color:var(--dfv-sec);font-weight:500;display:flex;align-items:center;justify-content:space-between;gap:8px;}",
+      ".dfv-toggle{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 11px;border-radius:9px;background:var(--dfv-surface);border:1px solid var(--dfv-line);margin-bottom:10px;cursor:pointer;}",
+      ".dfv-toggle-text{display:flex;flex-direction:column;gap:2px;}",
+      ".dfv-toggle-title{font-size:13px;font-weight:550;color:var(--dfv-text);}",
+      ".dfv-toggle-desc{font-size:11.5px;color:var(--dfv-muted);}",
+      ".dfv-hint{font-size:11.5px;color:var(--dfv-muted);line-height:1.45;}",
+      ".dfv-row-inline{display:flex;gap:8px;align-items:center;}",
+      "@media(max-width:920px){.dfv-grid{grid-template-columns:1fr;}}",
+    ].join("\n");
+
+    function injectStyles() {
+      if (typeof document === "undefined") return;
+      if (document.getElementById(STYLE_ID)) return;
+      var style = document.createElement("style");
+      style.id = STYLE_ID;
+      style.textContent = SCOPED_CSS;
+      document.head.appendChild(style);
+    }
+
+    function VoiceIcon(props) {
+      var size = (props && props.size) || 18;
+      return h(
+        "svg",
+        {
+          width: size,
+          height: size,
+          viewBox: "0 0 24 24",
+          fill: "none",
+          stroke: "currentColor",
+          strokeWidth: 2,
+          strokeLinecap: "round",
+          strokeLinejoin: "round",
+          "aria-hidden": "true",
+        },
+        h("path", { d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" }),
+        h("path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }),
+        h("line", { x1: 12, y1: 19, x2: 12, y2: 22 })
+      );
+    }
+
+    function computeRms(samples) {
+      if (!samples || !samples.length) return 0;
+      var sum = 0;
+      for (var i = 0; i < samples.length; i++) {
+        var v = samples[i];
+        sum += v * v;
+      }
+      return Math.sqrt(sum / samples.length);
+    }
+
+    function mergeFloat32Chunks(chunks) {
+      var total = 0;
+      for (var i = 0; i < chunks.length; i++) total += chunks[i].length;
+      var out = new Float32Array(total);
+      var offset = 0;
+      for (var j = 0; j < chunks.length; j++) {
+        out.set(chunks[j], offset);
+        offset += chunks[j].length;
+      }
+      return out;
+    }
+
+    function downsampleTo16k(input, inputSampleRate) {
+      if (inputSampleRate === TARGET_SAMPLE_RATE) return input;
+      var ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+      var outLen = Math.max(1, Math.round(input.length / ratio));
+      var out = new Float32Array(outLen);
+      for (var i = 0; i < outLen; i++) {
+        var pos = i * ratio;
+        var idx = Math.floor(pos);
+        var frac = pos - idx;
+        var a = input[idx] || 0;
+        var b = input[idx + 1] !== undefined ? input[idx + 1] : a;
+        out[i] = a + (b - a) * frac;
+      }
+      return out;
+    }
+
+    function encodeWavPcm16(samples, sampleRate) {
+      var buf = new ArrayBuffer(44 + samples.length * 2);
+      var view = new DataView(buf);
+      function writeAscii(off, str) {
+        for (var i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i));
+      }
+      writeAscii(0, "RIFF");
+      view.setUint32(4, 36 + samples.length * 2, true);
+      writeAscii(8, "WAVE");
+      writeAscii(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeAscii(36, "data");
+      view.setUint32(40, samples.length * 2, true);
+      var off = 44;
+      for (var i = 0; i < samples.length; i++) {
+        var s = samples[i];
+        if (s > 1) s = 1;
+        else if (s < -1) s = -1;
+        view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+        off += 2;
+      }
+      return new Blob([buf], { type: "audio/wav" });
+    }
+
+    function formatClock(ts) {
+      try {
+        var d = new Date(ts);
+        var hh = String(d.getHours()).padStart(2, "0");
+        var mm = String(d.getMinutes()).padStart(2, "0");
+        var ss = String(d.getSeconds()).padStart(2, "0");
+        return hh + ":" + mm + ":" + ss;
+      } catch (e) {
+        return "";
+      }
+    }
+
+    function VoiceWorkbench() {
+      var _status = useState(null);
+      var status = _status[0];
+      var setStatus = _status[1];
+
+      var _inCall = useState(false);
+      var inCall = _inCall[0];
+      var setInCall = _inCall[1];
+
+      var _phase = useState("idle");
+      var phase = _phase[0];
+      var setPhase = _phase[1];
+
+      var _muted = useState(false);
+      var muted = _muted[0];
+      var setMuted = _muted[1];
+
+      var _level = useState(0);
+      var level = _level[0];
+      var setLevel = _level[1];
+
+      var _notice = useState(null);
+      var notice = _notice[0];
+      var setNotice = _notice[1];
+
+      var _messages = useState([]);
+      var messages = _messages[0];
+      var setMessages = _messages[1];
+
+      var _draft = useState("");
+      var draft = _draft[0];
+      var setDraft = _draft[1];
+
+      var _auditioning = useState(false);
+      var auditioning = _auditioning[0];
+      var setAuditioning = _auditioning[1];
+
+      var _ttsMode = useState("Edge 免费神经音色");
+      var ttsMode = _ttsMode[0];
+      var setTtsMode = _ttsMode[1];
+
+      var inCallRef = useRef(false);
+      var phaseRef = useRef("idle");
+      var mutedRef = useRef(false);
+      var configRef = useRef({
+        voice: "zh-CN-XiaoxiaoNeural",
+        rate: "+0%",
+        silenceMs: 1200,
+        vadThreshold: 0.022,
+        bargeInEnabled: true,
+        voicePromptStyle: true,
+        workspaceId: "",
+        language: "auto",
+      });
+      var sessionIdRef = useRef(null);
+      var turnTokenRef = useRef(0);
+      var streamRef = useRef(null);
+      var audioCtxRef = useRef(null);
+      var processorRef = useRef(null);
+      var sourceNodeRef = useRef(null);
+      var currentAudioRef = useRef(null);
+      var currentBlobUrlRef = useRef(null);
+      var chatAbortRef = useRef(null);
+      var transcriptEndRef = useRef(null);
+
+      // VAD 状态
+      var preRollRef = useRef([]);
+      var speechChunksRef = useRef([]);
+      var isCapturingSpeechRef = useRef(false);
+      var startHitFramesRef = useRef(0);
+      var bargeHitFramesRef = useRef(0);
+      var lastLoudAtRef = useRef(0);
+      var speechStartedAtRef = useRef(0);
+
+      useEffect(function () {
+        injectStyles();
+      }, []);
+
+      useEffect(function () {
+        if (transcriptEndRef.current && typeof transcriptEndRef.current.scrollIntoView === "function") {
+          transcriptEndRef.current.scrollIntoView({ behavior: "smooth", block: "end" });
+        }
+      }, [messages.length]);
+
+      var setCallPhase = useCallback(function (next) {
+        phaseRef.current = next;
+        setPhase(next);
+      }, []);
+
+      var fetchStatus = useCallback(function () {
+        return fetch(API_BASE + "/api/status")
+          .then(function (res) {
+            return res.json();
+          })
+          .then(function (data) {
+            if (data && data.config) {
+              configRef.current = data.config;
+            }
+            if (data && data.activeSessionId) {
+              sessionIdRef.current = data.activeSessionId;
+            }
+            setStatus(data);
+            return data;
+          })
+          .catch(function (err) {
+            setNotice({ kind: "bad", text: "无法连接本地自由语音服务（127.0.0.1:4321）：" + (err.message || err) });
+            return null;
+          });
+      }, []);
+
+      useEffect(function () {
+        fetchStatus();
+      }, [fetchStatus]);
+
+      var updateConfig = useCallback(
+        function (patch) {
+          configRef.current = Object.assign({}, configRef.current, patch);
+          return fetch(API_BASE + "/api/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patch),
+          })
+            .then(function (res) {
+              return res.json();
+            })
+            .then(function (data) {
+              if (data && data.ok && data.status) {
+                configRef.current = data.status.config;
+                setStatus(data.status);
+              }
+            })
+            .catch(function () {});
+        },
+        []
+      );
+
+      var stopAudioPlayback = useCallback(function () {
+        if (currentAudioRef.current) {
+          try {
+            currentAudioRef.current.pause();
+            currentAudioRef.current.src = "";
+          } catch (e) {}
+          currentAudioRef.current = null;
+        }
+        if (currentBlobUrlRef.current) {
+          try {
+            URL.revokeObjectURL(currentBlobUrlRef.current);
+          } catch (e) {}
+          currentBlobUrlRef.current = null;
+        }
+        if (typeof window !== "undefined" && window.speechSynthesis) {
+          try {
+            window.speechSynthesis.cancel();
+          } catch (e) {}
+        }
+      }, []);
+
+      var resetVadBuffers = useCallback(function () {
+        speechChunksRef.current = [];
+        isCapturingSpeechRef.current = false;
+        startHitFramesRef.current = 0;
+        bargeHitFramesRef.current = 0;
+        lastLoudAtRef.current = 0;
+        speechStartedAtRef.current = 0;
+      }, []);
+
+      var interruptCurrentTurn = useCallback(
+        function (keepListening, seedFrames) {
+          turnTokenRef.current += 1;
+          stopAudioPlayback();
+          if (chatAbortRef.current) {
+            try {
+              chatAbortRef.current.abort();
+            } catch (e) {}
+            chatAbortRef.current = null;
+          }
+          fetch(API_BASE + "/api/cancel", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId: sessionIdRef.current || undefined }),
+          }).catch(function () {});
+
+          bargeHitFramesRef.current = 0;
+          if (keepListening && inCallRef.current) {
+            setCallPhase("listening");
+            if (seedFrames && seedFrames.length) {
+              isCapturingSpeechRef.current = true;
+              speechChunksRef.current = seedFrames.slice();
+              speechStartedAtRef.current = Date.now();
+              lastLoudAtRef.current = Date.now();
+            } else {
+              resetVadBuffers();
+            }
+          } else {
+            resetVadBuffers();
+            if (!inCallRef.current) setCallPhase("idle");
+          }
+        },
+        [stopAudioPlayback, setCallPhase, resetVadBuffers]
+      );
+
+      var appendMessage = useCallback(function (entry) {
+        setMessages(function (prev) {
+          return prev.concat([entry]);
+        });
+      }, []);
+
+      var speakWithBrowserFallback = useCallback(function (text, token) {
+        return new Promise(function (resolve) {
+          if (token !== turnTokenRef.current) {
+            resolve();
+            return;
+          }
+          if (typeof window === "undefined" || !window.speechSynthesis) {
+            resolve();
+            return;
+          }
+          try {
+            var utter = new SpeechSynthesisUtterance(text);
+            utter.lang = "zh-CN";
+            var voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+            var zh = voices.find(function (v) {
+              return v.lang && v.lang.toLowerCase().indexOf("zh") === 0;
+            });
+            if (zh) utter.voice = zh;
+            utter.onend = function () {
+              resolve();
+            };
+            utter.onerror = function () {
+              resolve();
+            };
+            window.speechSynthesis.speak(utter);
+          } catch (e) {
+            resolve();
+          }
+        });
+      }, []);
+
+      var fetchTtsAudioBlob = useCallback(function (sentence, token) {
+        var cfg = configRef.current;
+        return fetch(API_BASE + "/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: sentence,
+            voice: cfg.voice,
+            rate: cfg.rate,
+          }),
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            if (token !== turnTokenRef.current) return null;
+            return res.blob();
+          })
+          .catch(function () {
+            return null;
+          });
+      }, []);
+
+      var playAudioBlob = useCallback(
+        function (blob, token) {
+          return new Promise(function (resolve) {
+            if (!blob || token !== turnTokenRef.current) {
+              resolve(false);
+              return;
+            }
+            try {
+              var url = URL.createObjectURL(blob);
+              var audio = new Audio(url);
+              currentBlobUrlRef.current = url;
+              currentAudioRef.current = audio;
+
+              var done = function (ok) {
+                if (currentAudioRef.current === audio) currentAudioRef.current = null;
+                if (currentBlobUrlRef.current === url) currentBlobUrlRef.current = null;
+                try {
+                  URL.revokeObjectURL(url);
+                } catch (e) {}
+                resolve(ok);
+              };
+              audio.onended = function () {
+                done(true);
+              };
+              audio.onerror = function () {
+                done(false);
+              };
+              var playPromise = audio.play();
+              if (playPromise && typeof playPromise.catch === "function") {
+                playPromise.catch(function () {
+                  done(false);
+                });
+              }
+            } catch (e) {
+              resolve(false);
+            }
+          });
+        },
+        []
+      );
+
+      var speakSentences = useCallback(
+        async function (sentences, token) {
+          if (!sentences || !sentences.length) return;
+          setCallPhase("speaking");
+
+          // 流水线预取：播放第 i 句的同时预先请求第 i+1 句
+          var nextPromise = fetchTtsAudioBlob(sentences[0], token);
+          for (var i = 0; i < sentences.length; i++) {
+            if (token !== turnTokenRef.current) return;
+            var currentBlobPromise = nextPromise;
+            nextPromise =
+              i + 1 < sentences.length ? fetchTtsAudioBlob(sentences[i + 1], token) : null;
+
+            var blob = await currentBlobPromise;
+            if (token !== turnTokenRef.current) return;
+
+            if (blob && blob.size > 0) {
+              setTtsMode("Edge 免费神经音色");
+              var ok = await playAudioBlob(blob, token);
+              if (!ok && token === turnTokenRef.current) {
+                setTtsMode("浏览器离线朗读（回退）");
+                await speakWithBrowserFallback(sentences[i], token);
+              }
+            } else {
+              setTtsMode("浏览器离线朗读（回退）");
+              await speakWithBrowserFallback(sentences[i], token);
+            }
+          }
+        },
+        [fetchTtsAudioBlob, playAudioBlob, speakWithBrowserFallback, setCallPhase]
+      );
+
+      var submitUserText = useCallback(
+        async function (text, asrMs) {
+          var clean = String(text || "").trim();
+          if (!clean) {
+            if (inCallRef.current) setCallPhase("listening");
+            return;
+          }
+
+          turnTokenRef.current += 1;
+          var token = turnTokenRef.current;
+          stopAudioPlayback();
+
+          appendMessage({
+            id: "u-" + Date.now() + "-" + Math.random(),
+            role: "user",
+            text: clean,
+            ts: Date.now(),
+            asrMs: asrMs,
+          });
+
+          setCallPhase("thinking");
+          setNotice(null);
+
+          var abortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+          chatAbortRef.current = abortCtrl;
+
+          try {
+            var res = await fetch(API_BASE + "/api/chat", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                text: clean,
+                sessionId: sessionIdRef.current || undefined,
+                workspaceId: configRef.current.workspaceId || undefined,
+                asrMs: asrMs,
+              }),
+              signal: abortCtrl ? abortCtrl.signal : undefined,
+            });
+            var data = await res.json();
+            if (token !== turnTokenRef.current) return;
+            if (!res.ok || !data.ok) {
+              setNotice({ kind: "bad", text: "DSH 回复失败：" + (data.error || "未知错误") });
+              setCallPhase(inCallRef.current ? "listening" : "idle");
+              return;
+            }
+            if (data.sessionId) sessionIdRef.current = data.sessionId;
+            if (data.status === "cancelled") {
+              setCallPhase(inCallRef.current ? "listening" : "idle");
+              return;
+            }
+
+            appendMessage({
+              id: "a-" + Date.now() + "-" + Math.random(),
+              role: "assistant",
+              text: data.replyText || "",
+              ts: Date.now(),
+              llmMs: data.llmMs,
+            });
+
+            var sentences =
+              Array.isArray(data.sentences) && data.sentences.length
+                ? data.sentences
+                : data.spokenText
+                  ? [data.spokenText]
+                  : [];
+
+            if (sentences.length > 0 && inCallRef.current) {
+              await speakSentences(sentences, token);
+            } else if (sentences.length > 0 && !inCallRef.current) {
+              // 手动发文字时也可以朗读，结束后回到空闲
+              await speakSentences(sentences, token);
+            }
+          } catch (err) {
+            if (token !== turnTokenRef.current) return;
+            if (err && err.name === "AbortError") return;
+            setNotice({ kind: "bad", text: "请求失败：" + (err.message || err) });
+          } finally {
+            if (chatAbortRef.current === abortCtrl) chatAbortRef.current = null;
+            if (token === turnTokenRef.current) {
+              resetVadBuffers();
+              setCallPhase(inCallRef.current ? "listening" : "idle");
+            }
+          }
+        },
+        [appendMessage, resetVadBuffers, setCallPhase, speakSentences, stopAudioPlayback]
+      );
+
+      var finalizeUtterance = useCallback(async () => {
+        if (!isCapturingSpeechRef.current) return;
+        var chunks = speechChunksRef.current;
+        var inputRate = audioCtxRef.current ? audioCtxRef.current.sampleRate : 48000;
+        resetVadBuffers();
+
+        if (!chunks.length) {
+          if (inCallRef.current) setCallPhase("listening");
+          return;
+        }
+
+        var merged = mergeFloat32Chunks(chunks);
+        var seconds = merged.length / inputRate;
+        if (seconds < MIN_UTTERANCE_SECONDS) {
+          if (inCallRef.current) setCallPhase("listening");
+          return;
+        }
+
+        var downsampled = downsampleTo16k(merged, inputRate);
+        var wavBlob = encodeWavPcm16(downsampled, TARGET_SAMPLE_RATE);
+
+        setCallPhase("recognizing");
+        var myToken = turnTokenRef.current;
+
+        try {
+          var res = await fetch(
+            API_BASE + "/api/asr?language=" + encodeURIComponent(configRef.current.language || "auto"),
+            {
+              method: "POST",
+              headers: { "Content-Type": "audio/wav" },
+              body: wavBlob,
+            }
+          );
+          var data = await res.json();
+          if (myToken !== turnTokenRef.current) return;
+          if (!res.ok || !data.ok) {
+            setNotice({ kind: "warn", text: "语音识别提示：" + (data.error || "请稍后再试") });
+            setCallPhase(inCallRef.current ? "listening" : "idle");
+            return;
+          }
+          var recognized = String(data.text || "").trim();
+          if (!recognized) {
+            setCallPhase(inCallRef.current ? "listening" : "idle");
+            return;
+          }
+          await submitUserText(recognized, data.durationMs);
+        } catch (err) {
+          if (myToken !== turnTokenRef.current) return;
+          setNotice({ kind: "bad", text: "语音识别请求失败：" + (err.message || err) });
+          setCallPhase(inCallRef.current ? "listening" : "idle");
+        }
+      }, [resetVadBuffers, setCallPhase, submitUserText]);
+
+      var teardownAudio = useCallback(function () {
+        if (processorRef.current) {
+          try {
+            processorRef.current.disconnect();
+            processorRef.current.onaudioprocess = null;
+          } catch (e) {}
+          processorRef.current = null;
+        }
+        if (sourceNodeRef.current) {
+          try {
+            sourceNodeRef.current.disconnect();
+          } catch (e) {}
+          sourceNodeRef.current = null;
+        }
+        if (audioCtxRef.current) {
+          try {
+            audioCtxRef.current.close();
+          } catch (e) {}
+          audioCtxRef.current = null;
+        }
+        if (streamRef.current) {
+          try {
+            var tracks = streamRef.current.getTracks();
+            for (var i = 0; i < tracks.length; i++) tracks[i].stop();
+          } catch (e) {}
+          streamRef.current = null;
+        }
+        setLevel(0);
+      }, []);
+
+      var endCall = useCallback(
+        function () {
+          inCallRef.current = false;
+          setInCall(false);
+          interruptCurrentTurn(false);
+          teardownAudio();
+          setCallPhase("idle");
+        },
+        [interruptCurrentTurn, teardownAudio, setCallPhase]
+      );
+
+      var startCall = useCallback(async () => {
+        setNotice(null);
+        var snap = await fetchStatus();
+        if (!snap) return;
+        if (snap.asrStatus && !snap.asrStatus.ready) {
+          setNotice({ kind: "warn", text: snap.asrStatus.detail });
+          return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          setNotice({ kind: "bad", text: "当前环境不支持麦克风访问（getUserMedia）" });
+          return;
+        }
+
+        try {
+          var stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              channelCount: 1,
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          streamRef.current = stream;
+
+          var AudioCtx = window.AudioContext || window.webkitAudioContext;
+          var audioCtx = new AudioCtx();
+          audioCtxRef.current = audioCtx;
+          var source = audioCtx.createMediaStreamSource(stream);
+          sourceNodeRef.current = source;
+          var processor = audioCtx.createScriptProcessor(4096, 1, 1);
+          processorRef.current = processor;
+
+          // 必须连到静音增益节点才能触发 onaudioprocess，但绝不回放麦克风到扬声器
+          var silentGain = audioCtx.createGain();
+          silentGain.gain.value = 0;
+          source.connect(processor);
+          processor.connect(silentGain);
+          silentGain.connect(audioCtx.destination);
+
+          inCallRef.current = true;
+          setInCall(true);
+          setMuted(false);
+          mutedRef.current = false;
+          preRollRef.current = [];
+          resetVadBuffers();
+          setCallPhase("listening");
+
+          processor.onaudioprocess = function (ev) {
+            if (!inCallRef.current) return;
+            var input = ev.inputBuffer.getChannelData(0);
+            var copy = new Float32Array(input.length);
+            copy.set(input);
+
+            if (mutedRef.current) {
+              setLevel(0);
+              return;
+            }
+
+            var rms = computeRms(copy);
+            var uiLevel = Math.min(1, rms * 14);
+            setLevel(uiLevel);
+
+            var cfg = configRef.current;
+            var threshold = Number(cfg.vadThreshold) || 0.022;
+            var silenceMs = Number(cfg.silenceMs) || 1200;
+            var curPhase = phaseRef.current;
+
+            // 开口打断（Barge-in）：AI 正在思考或朗读时，持续高于较高阈值才打断
+            if (curPhase === "speaking" || curPhase === "thinking") {
+              if (!cfg.bargeInEnabled) {
+                bargeHitFramesRef.current = 0;
+                return;
+              }
+              var bargeThreshold = Math.max(threshold * 1.85, 0.045);
+              if (rms >= bargeThreshold) {
+                bargeHitFramesRef.current += 1;
+                preRollRef.current.push(copy);
+                if (preRollRef.current.length > BARGE_IN_FRAMES + 2) preRollRef.current.shift();
+                if (bargeHitFramesRef.current >= BARGE_IN_FRAMES) {
+                  interruptCurrentTurn(true, preRollRef.current);
+                  preRollRef.current = [];
+                }
+              } else {
+                bargeHitFramesRef.current = 0;
+              }
+              return;
+            }
+
+            if (curPhase !== "listening") return;
+
+            var now = Date.now();
+            if (!isCapturingSpeechRef.current) {
+              preRollRef.current.push(copy);
+              if (preRollRef.current.length > PRE_ROLL_MAX_FRAMES) preRollRef.current.shift();
+
+              if (rms >= threshold) {
+                startHitFramesRef.current += 1;
+                if (startHitFramesRef.current >= SPEECH_START_FRAMES) {
+                  isCapturingSpeechRef.current = true;
+                  speechChunksRef.current = preRollRef.current.slice();
+                  preRollRef.current = [];
+                  speechStartedAtRef.current = now;
+                  lastLoudAtRef.current = now;
+                  startHitFramesRef.current = 0;
+                }
+              } else {
+                startHitFramesRef.current = 0;
+              }
+            } else {
+              speechChunksRef.current.push(copy);
+              if (rms >= threshold * 0.72) {
+                lastLoudAtRef.current = now;
+              }
+              var elapsedSec = (now - speechStartedAtRef.current) / 1000;
+              if (now - lastLoudAtRef.current >= silenceMs || elapsedSec >= MAX_UTTERANCE_SECONDS) {
+                finalizeUtterance();
+              }
+            }
+          };
+        } catch (err) {
+          teardownAudio();
+          inCallRef.current = false;
+          setInCall(false);
+          setCallPhase("idle");
+          setNotice({ kind: "bad", text: "无法启动麦克风：" + (err.message || err) });
+        }
+      }, [fetchStatus, finalizeUtterance, interruptCurrentTurn, resetVadBuffers, setCallPhase, teardownAudio]);
+
+      useEffect(
+        function () {
+          return function () {
+            inCallRef.current = false;
+            stopAudioPlayback();
+            if (chatAbortRef.current) {
+              try {
+                chatAbortRef.current.abort();
+              } catch (e) {}
+            }
+            teardownAudio();
+          };
+        },
+        [stopAudioPlayback, teardownAudio]
+      );
+
+      var handleToggleMute = useCallback(function () {
+        var next = !mutedRef.current;
+        mutedRef.current = next;
+        setMuted(next);
+      }, []);
+
+      var handleNewSession = useCallback(function () {
+        interruptCurrentTurn(inCallRef.current);
+        sessionIdRef.current = null;
+        setMessages([]);
+        setNotice({ kind: "ok", text: "已开启全新的语音对话会话" });
+        fetch(API_BASE + "/api/session/new", { method: "POST" }).catch(function () {});
+      }, [interruptCurrentTurn, fetchStatus]);
+
+      var handleAudition = useCallback(async () => {
+        setAuditioning(true);
+        var token = ++turnTokenRef.current;
+        stopAudioPlayback();
+        try {
+          var blob = await fetchTtsAudioBlob("你好，我是你的自由语音助手，现在可以随时开口打断我。", token);
+          if (blob && blob.size > 0) {
+            setTtsMode("Edge 免费神经音色");
+            var ok = await playAudioBlob(blob, token);
+            if (!ok) {
+              setTtsMode("浏览器离线朗读（回退）");
+              await speakWithBrowserFallback("你好，我是你的自由语音助手。", token);
+            }
+          } else {
+            setTtsMode("浏览器离线朗读（回退）");
+            await speakWithBrowserFallback("你好，我是你的自由语音助手。", token);
+          }
+        } finally {
+          setAuditioning(false);
+        }
+      }, [fetchTtsAudioBlob, playAudioBlob, speakWithBrowserFallback, stopAudioPlayback]);
+
+      var handleSendDraft = useCallback(
+        function (ev) {
+          if (ev && ev.preventDefault) ev.preventDefault();
+          var text = draft.trim();
+          if (!text) return;
+          setDraft("");
+          submitUserText(text);
+        },
+        [draft, submitUserText]
+      );
+
+      var meta = CALL_PHASE_META[phase] || CALL_PHASE_META.idle;
+      var voices = (status && status.voices && status.voices.length ? status.voices : FALLBACK_VOICES);
+      var workspaces = (status && status.workspaces) || [];
+      var cfg = (status && status.config) || configRef.current;
+      var asrStatus = (status && status.asrStatus) || { ready: false, mode: "unavailable", detail: "检测中..." };
+      var hostReady = (status && status.hostReady) || { sessionController: false, workspaceRegistry: false };
+      var orbScale = phase === "listening" ? 1 + level * 0.16 : phase === "speaking" ? 1.08 : 1;
+
+      return h(
+        "div",
+        { className: "dfv-root" },
+        h(
+          "div",
+          { className: "dfv-shell" },
+          h(
+            "div",
+            { className: "dfv-header" },
+            h(
+              "div",
+              null,
+              h(
+                "div",
+                { className: "dfv-title-row" },
+                h("h1", { className: "dfv-title" }, "自由语音"),
+                h(
+                  "span",
+                  { className: "dfv-badge" },
+                  h("span", { className: "dfv-dot " + (inCall ? "ok" : "off") }),
+                  inCall ? "通话中" : "待机"
+                )
+              ),
+              h("div", { className: "dfv-sub" }, "0 费用 · 0 显存 · 本地 SenseVoice 识别 + 自然神经音色 · 免按键开口打断")
+            ),
+            h(
+              "div",
+              { className: "dfv-badges" },
+              h(
+                "span",
+                { className: "dfv-badge" },
+                h("span", { className: "dfv-dot " + (asrStatus.ready ? "ok" : "warn") }),
+                asrStatus.ready ? "听写：本地 SenseVoice 就绪" : "听写：待准备"
+              ),
+              h(
+                "span",
+                { className: "dfv-badge" },
+                h("span", { className: "dfv-dot ok" }),
+                "音色：" + ttsMode
+              ),
+              h(
+                "span",
+                { className: "dfv-badge" },
+                h("span", { className: "dfv-dot " + (hostReady.sessionController ? "ok" : "bad") }),
+                hostReady.sessionController ? "DSH 会话已连接" : "DSH 会话未就绪"
+              )
+            )
+          ),
+
+          notice
+            ? h("div", { className: "dfv-banner " + (notice.kind || "") }, notice.text)
+            : null,
+
+          !asrStatus.ready
+            ? h("div", { className: "dfv-banner warn" }, asrStatus.detail)
+            : null,
+
+          h(
+            "div",
+            { className: "dfv-grid" },
+            // 左侧：通话主舞台 + 对话文字记录
+            h(
+              "div",
+              { style: { display: "grid", gap: "18px" } },
+              h(
+                "div",
+                { className: "dfv-card dfv-stage" },
+                h(
+                  "div",
+                  { className: "dfv-orb-wrap" },
+                  h("div", {
+                    className: "dfv-orb-ring",
+                    style: {
+                      transform: "scale(" + (1 + level * 0.22).toFixed(3) + ")",
+                      opacity: inCall ? 0.5 + level * 0.5 : 0.2,
+                    },
+                  }),
+                  h(
+                    "div",
+                    {
+                      className: "dfv-orb " + phase,
+                      style: { transform: "scale(" + orbScale.toFixed(3) + ")" },
+                    },
+                    h(VoiceIcon, { size: 38 })
+                  )
+                ),
+                h("h2", { className: "dfv-phase-label" }, meta.label),
+                h("p", { className: "dfv-phase-sub" }, meta.sub),
+                h(
+                  "div",
+                  { className: "dfv-meter" },
+                  h("div", {
+                    className: "dfv-meter-fill",
+                    style: { width: Math.round((inCall && !muted ? level : 0) * 100) + "%" },
+                  })
+                ),
+                h(
+                  "div",
+                  { className: "dfv-btn-row" },
+                  !inCall
+                    ? h("button", { className: "dfv-btn hero", onClick: startCall }, "开始自由通话")
+                    : h("button", { className: "dfv-btn hero danger", onClick: endCall }, "挂断通话"),
+                  inCall
+                    ? h(
+                        "button",
+                        { className: "dfv-btn" + (muted ? " warn" : ""), onClick: handleToggleMute },
+                        muted ? "取消静音" : "静音麦克风"
+                      )
+                    : null,
+                  phase === "listening" && isCapturingSpeechRef.current
+                    ? h("button", { className: "dfv-btn", onClick: finalizeUtterance }, "说完了")
+                    : null,
+                  phase === "speaking" || phase === "thinking"
+                    ? h(
+                        "button",
+                        {
+                          className: "dfv-btn warn",
+                          onClick: function () {
+                            interruptCurrentTurn(inCallRef.current);
+                          },
+                        },
+                        "打断 AI"
+                      )
+                    : null,
+                  h("button", { className: "dfv-btn", onClick: handleNewSession }, "新对话")
+                )
+              ),
+
+              h(
+                "div",
+                { className: "dfv-card" },
+                h(
+                  "div",
+                  { className: "dfv-sec-title" },
+                  h("span", null, "实时对话字幕"),
+                  h(
+                    "span",
+                    { className: "dfv-hint" },
+                    sessionIdRef.current ? "会话：" + sessionIdRef.current.slice(0, 10) : "自动创建新会话"
+                  )
+                ),
+                h(
+                  "div",
+                  { className: "dfv-transcript" },
+                  messages.length === 0
+                    ? h("div", { className: "dfv-empty" }, "开始自由通话并直接说话，或者在下方输入文字测试语音回答。")
+                    : messages.map(function (m) {
+                        return h(
+                          "div",
+                          { key: m.id, className: "dfv-msg " + m.role },
+                          h(
+                            "div",
+                            { className: "dfv-msg-meta" },
+                            h("span", null, m.role === "user" ? "你" : "DSH"),
+                            h("span", null, formatClock(m.ts)),
+                            m.asrMs ? h("span", null, "识别 " + (m.asrMs / 1000).toFixed(2) + "s") : null,
+                            m.llmMs ? h("span", null, "回复 " + (m.llmMs / 1000).toFixed(1) + "s") : null
+                          ),
+                          h("div", null, m.text)
+                        );
+                      }),
+                  h("div", { ref: transcriptEndRef })
+                ),
+                h(
+                  "form",
+                  { className: "dfv-compose", onSubmit: handleSendDraft },
+                  h("input", {
+                    className: "dfv-input",
+                    placeholder: "也可以打字发一句测试语音对话…",
+                    value: draft,
+                    onChange: function (e) {
+                      setDraft(e.target.value);
+                    },
+                  }),
+                  h("button", { className: "dfv-btn", type: "submit" }, "发送")
+                )
+              )
+            ),
+
+            // 右侧：音色与通话偏好设置
+            h(
+              "div",
+              { className: "dfv-card" },
+              h("div", { className: "dfv-sec-title" }, h("span", null, "音色与通话设置")),
+
+              h(
+                "div",
+                { className: "dfv-field" },
+                h("label", { className: "dfv-label" }, "AI 说话音色"),
+                h(
+                  "div",
+                  { className: "dfv-row-inline" },
+                  h(
+                    "select",
+                    {
+                      className: "dfv-select",
+                      value: cfg.voice,
+                      onChange: function (e) {
+                        updateConfig({ voice: e.target.value });
+                      },
+                    },
+                    voices.map(function (v) {
+                      return h("option", { key: v.id, value: v.id }, v.name + " · " + v.style);
+                    })
+                  ),
+                  h(
+                    "button",
+                    { className: "dfv-btn sm", disabled: auditioning, onClick: handleAudition },
+                    auditioning ? "播放中" : "试听"
+                  )
+                )
+              ),
+
+              h(
+                "div",
+                { className: "dfv-field" },
+                h(
+                  "label",
+                  { className: "dfv-label" },
+                  h("span", null, "语速"),
+                  h("span", { className: "dfv-hint" }, cfg.rate)
+                ),
+                h(
+                  "select",
+                  {
+                    className: "dfv-select",
+                    value: cfg.rate,
+                    onChange: function (e) {
+                      updateConfig({ rate: e.target.value });
+                    },
+                  },
+                  h("option", { value: "-20%" }, "慢速 (-20%)"),
+                  h("option", { value: "-10%" }, "稍慢 (-10%)"),
+                  h("option", { value: "+0%" }, "自然 (+0%)"),
+                  h("option", { value: "+10%" }, "稍快 (+10%)"),
+                  h("option", { value: "+20%" }, "偏快 (+20%)"),
+                  h("option", { value: "+30%" }, "快速 (+30%)")
+                )
+              ),
+
+              h(
+                "div",
+                { className: "dfv-field" },
+                h(
+                  "label",
+                  { className: "dfv-label" },
+                  h("span", null, "停顿多久自动发送"),
+                  h("span", { className: "dfv-hint" }, (cfg.silenceMs / 1000).toFixed(1) + " 秒")
+                ),
+                h(
+                  "select",
+                  {
+                    className: "dfv-select",
+                    value: String(cfg.silenceMs),
+                    onChange: function (e) {
+                      updateConfig({ silenceMs: Number(e.target.value) });
+                    },
+                  },
+                  h("option", { value: "800" }, "快节奏（0.8 秒）"),
+                  h("option", { value: "1200" }, "自然默认（1.2 秒）"),
+                  h("option", { value: "1800" }, "从容思考（1.8 秒）"),
+                  h("option", { value: "2500" }, "较长停顿（2.5 秒）")
+                )
+              ),
+
+              h(
+                "div",
+                { className: "dfv-field" },
+                h("label", { className: "dfv-label" }, "麦克风防误触灵敏度"),
+                h(
+                  "select",
+                  {
+                    className: "dfv-select",
+                    value: String(cfg.vadThreshold),
+                    onChange: function (e) {
+                      updateConfig({ vadThreshold: Number(e.target.value) });
+                    },
+                  },
+                  h("option", { value: "0.014" }, "灵敏（安静房间 / 耳机）"),
+                  h("option", { value: "0.022" }, "标准（推荐）"),
+                  h("option", { value: "0.036" }, "抗噪（外放 / 环境较吵）")
+                )
+              ),
+
+              h(
+                "div",
+                { className: "dfv-field" },
+                h("label", { className: "dfv-label" }, "对话工作区"),
+                h(
+                  "select",
+                  {
+                    className: "dfv-select",
+                    value: cfg.workspaceId || "",
+                    onChange: function (e) {
+                      updateConfig({ workspaceId: e.target.value });
+                    },
+                  },
+                  h("option", { value: "" }, "自动选择第一个工作区"),
+                  workspaces.map(function (w) {
+                    return h("option", { key: w.id, value: w.id }, w.title);
+                  })
+                )
+              ),
+
+              h(
+                "label",
+                { className: "dfv-toggle" },
+                h(
+                  "span",
+                  { className: "dfv-toggle-text" },
+                  h("span", { className: "dfv-toggle-title" }, "开口打断（Barge-in）"),
+                  h("span", { className: "dfv-toggle-desc" }, "AI 说话时直接开口，自动停播并听你说")
+                ),
+                h("input", {
+                  type: "checkbox",
+                  checked: cfg.bargeInEnabled !== false,
+                  onChange: function (e) {
+                    updateConfig({ bargeInEnabled: e.target.checked });
+                  },
+                })
+              ),
+
+              h(
+                "label",
+                { className: "dfv-toggle" },
+                h(
+                  "span",
+                  { className: "dfv-toggle-text" },
+                  h("span", { className: "dfv-toggle-title" }, "口语简短回复模式"),
+                  h("span", { className: "dfv-toggle-desc" }, "提示 AI 控制在 2～5 句内，对话更像打电话")
+                ),
+                h("input", {
+                  type: "checkbox",
+                  checked: cfg.voicePromptStyle !== false,
+                  onChange: function (e) {
+                    updateConfig({ voicePromptStyle: e.target.checked });
+                  },
+                })
+              ),
+
+              h(
+                "div",
+                { className: "dfv-hint", style: { marginTop: "6px" } },
+                "提示：如果使用音箱外放，建议把灵敏度调到「抗噪」或戴耳机，打断效果最接近 ChatGPT 语音通话。以后若想换本地 GPU 音色，随时可切回 Breeze Voice。"
+              )
+            )
+          )
+        )
+      );
+    }
+
+    var inject = ["slots"];
+
+    function apply(ctx) {
+      var slots = ctx.get("slots");
+      if (!slots) return;
+
+      slots.inject("sidebar.panellist", function () {
+        return slots.register(
+          {
+            name: "sidebar.panellist",
+            id: "dsh-free-voice",
+            order: 28,
+            label: "自由语音",
+          },
+          VoiceIcon
+        );
+      });
+
+      slots.inject("main", function () {
+        return slots.register(
+          {
+            name: "main",
+            key: "dsh-free-voice",
+          },
+          VoiceWorkbench
+        );
+      });
+
+      slots.inject("plugins.bundle.config", function () {
+        return slots.register(
+          {
+            name: "plugins.bundle.config",
+            key: "dsh-free-voice",
+          },
+          VoiceWorkbench
+        );
+      });
+    }
+
+    exports.VoiceIcon = VoiceIcon;
+    exports.VoiceWorkbench = VoiceWorkbench;
+    exports.encodeWavPcm16 = encodeWavPcm16;
+    exports.downsampleTo16k = downsampleTo16k;
+    exports.inject = inject;
+    exports.apply = apply;
+    return module.exports;
+  },
+});
