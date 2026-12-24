@@ -51,12 +51,12 @@
       },
       "versions": [
         {
-          "version": "0.2.0",
-          "publishTimestamp": 1798076721,
+          "version": "0.3.0",
+          "publishTimestamp": 1798077840,
           "source": {
             "type": "git",
             "url": "https://github.com/rocklee725/dsh-free-voice",
-            "commit": "746c99528eca69160100576d776d2ad5185333bf"
+            "commit": "2bdbd3562a5ee15364f44f663c8d6b192d7e05c0"
           },
           "engines": {
             "dsh": ">=0.2.1-rc.1"
