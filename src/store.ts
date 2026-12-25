@@ -17,7 +17,8 @@ import type { TtsEngine, VoiceConfig, VoiceTurnRecord } from './types.js';
 export const DEFAULT_VOICE_ID = 'zh-CN-XiaoxiaoNeural';
 
 export const DEFAULT_CONFIG: VoiceConfig = {
-  ttsEngine: 'qwen3-local',
+  ttsEngine: 'edge',
+  allowOnlineFallback: false,
   localTtsUrl: DEFAULT_LOCAL_TTS_URL,
   qwenSpeaker: DEFAULT_QWEN_SPEAKER,
   qwenInstruct: DEFAULT_QWEN_INSTRUCT,
@@ -59,6 +60,10 @@ export function sanitizeConfigPatch(
 
   if (typeof patch.ttsEngine === 'string' && ALLOWED_ENGINES.has(patch.ttsEngine as TtsEngine)) {
     next.ttsEngine = patch.ttsEngine as TtsEngine;
+  }
+
+  if (typeof patch.allowOnlineFallback === 'boolean') {
+    next.allowOnlineFallback = patch.allowOnlineFallback;
   }
 
   if (patch.localTtsUrl !== undefined) {

@@ -7,10 +7,10 @@
 import { LocalAsrEngine, parseWavPcm16, stripSenseVoiceTags } from './asr.js';
 import { ALLOWED_VOICE_IDS, cleanForSpeech, generateSecMsGecV2, splitSpokenSentences, synthesizeEdgeTts, VOICE_PRESETS, } from './edge-tts.js';
 import { ALLOWED_QWEN_SPEAKERS, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, isAllowedLoopbackUrl, normalizeLocalTtsUrl, probeLocalTts, QWEN_SPEAKER_PRESETS, synthesizeLocalQwenTts, unloadLocalTts, } from './local-tts.js';
-import { PLUGIN_VERSION, VoiceControlServer } from './server.js';
+import { CLIENT_HEADER, PLUGIN_ID, PLUGIN_VERSION, ROUTE_PREFIX, VoiceControlServer, validateIncomingRequest, } from './server.js';
 import { DEFAULT_CONFIG, DEFAULT_VOICE_ID, normalizeRate, resolveDataDir, sanitizeConfigPatch, VoiceStore, } from './store.js';
 import { extractAssistantText, VoiceSessionController } from './voice-session.js';
-export const name = 'dsh-free-voice';
+export const name = PLUGIN_ID;
 function bindOptional(ctx, serviceName, onReady) {
     const direct = (typeof ctx.get === 'function' ? ctx.get(serviceName) : ctx[serviceName]);
     if (direct) {
@@ -26,11 +26,23 @@ function bindOptional(ctx, serviceName, onReady) {
         });
     }
 }
+function getWebServer(ctx) {
+    const candidate = (typeof ctx.get === 'function' ? ctx.get('webServer') : ctx.webServer);
+    if (candidate && typeof candidate.register === 'function') {
+        return candidate;
+    }
+    return undefined;
+}
 export function apply(ctx, config = {}) {
     const store = new VoiceStore(config.dataDir, ALLOWED_VOICE_IDS);
     const asr = new LocalAsrEngine();
     const session = new VoiceSessionController();
-    const server = new VoiceControlServer({ store, asr, session });
+    const server = new VoiceControlServer({
+        store,
+        asr,
+        session,
+        authToken: config.authToken,
+    });
     bindOptional(ctx, 'sessionController', (ctrl) => {
         session.setSessionController(ctrl);
         return () => session.setSessionController(undefined);
@@ -44,16 +56,30 @@ export function apply(ctx, config = {}) {
         return () => asr.setHostSpeechToText(undefined);
     });
     ctx.effect(() => {
-        if (config.autoStart !== false) {
+        let webDispose;
+        const webServer = getWebServer(ctx);
+        if (webServer) {
+            // 宿主同源代理已就绪：绝不绑定旧独立端口 4321
+            webDispose = server.registerOnWebServer(webServer);
+        }
+        else if (config.autoStart !== false) {
             server.start(config.port ?? 4321).catch((err) => {
                 console.warn('[dsh-free-voice] 本地语音服务启动失败:', err instanceof Error ? err.message : err);
             });
         }
         return async () => {
+            if (webDispose) {
+                try {
+                    webDispose();
+                }
+                catch {
+                    // 忽略路由卸载异常
+                }
+            }
             await session.cancelActiveTurn();
             await server.stop();
         };
     }, 'dsh-free-voice:server');
 }
-export { ALLOWED_QWEN_SPEAKERS, ALLOWED_VOICE_IDS, DEFAULT_CONFIG, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, DEFAULT_VOICE_ID, LocalAsrEngine, PLUGIN_VERSION, QWEN_SPEAKER_PRESETS, VOICE_PRESETS, VoiceControlServer, VoiceSessionController, VoiceStore, cleanForSpeech, extractAssistantText, generateSecMsGecV2, isAllowedLoopbackUrl, normalizeLocalTtsUrl, normalizeRate, parseWavPcm16, probeLocalTts, resolveDataDir, sanitizeConfigPatch, splitSpokenSentences, stripSenseVoiceTags, synthesizeEdgeTts, synthesizeLocalQwenTts, unloadLocalTts, };
+export { ALLOWED_QWEN_SPEAKERS, ALLOWED_VOICE_IDS, CLIENT_HEADER, DEFAULT_CONFIG, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, DEFAULT_VOICE_ID, LocalAsrEngine, PLUGIN_ID, PLUGIN_VERSION, QWEN_SPEAKER_PRESETS, ROUTE_PREFIX, VOICE_PRESETS, VoiceControlServer, VoiceSessionController, VoiceStore, cleanForSpeech, extractAssistantText, generateSecMsGecV2, isAllowedLoopbackUrl, normalizeLocalTtsUrl, normalizeRate, parseWavPcm16, probeLocalTts, resolveDataDir, sanitizeConfigPatch, splitSpokenSentences, stripSenseVoiceTags, synthesizeEdgeTts, synthesizeLocalQwenTts, unloadLocalTts, validateIncomingRequest, };
 //# sourceMappingURL=index.js.map

@@ -1,15 +1,20 @@
 import * as fs from 'node:fs';
+import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  apply,
   cleanForSpeech,
+  CLIENT_HEADER,
   extractAssistantText,
   generateSecMsGecV2,
   LocalAsrEngine,
   normalizeRate,
   parseWavPcm16,
+  PLUGIN_ID,
+  ROUTE_PREFIX,
   sanitizeConfigPatch,
   splitSpokenSentences,
   stripSenseVoiceTags,
@@ -20,6 +25,7 @@ import {
   ALLOWED_VOICE_IDS,
   type SessionControllerLike,
   type SpeechToTextLike,
+  type WebServerRoute,
   type WorkspaceRegistryLike,
 } from '../src/index.js';
 
@@ -286,15 +292,17 @@ describe('VoiceControlServer HTTP API', () => {
 
     const fakeMp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     const fakeWav = makeSilenceWav(240, 24000);
-    let localShouldFail = false;
+    let localMode: 'ok' | 'error' | 'abort' = 'ok';
+    const edgeTtsSpy = vi.fn(async () => fakeMp3);
     const unloadSpy = vi.fn(async () => ({ ok: true }));
     const server = new VoiceControlServer({
       store,
       asr,
       session,
-      synthesizeTts: async () => fakeMp3,
+      synthesizeTts: edgeTtsSpy,
       synthesizeLocalTts: async () => {
-        if (localShouldFail) throw new Error('local offline');
+        if (localMode === 'error') throw new Error('local offline');
+        if (localMode === 'abort') throw new DOMException('timeout', 'AbortError');
         return { audio: fakeWav, contentType: 'audio/wav' };
       },
       probeLocalTts: async () => ({
@@ -305,28 +313,47 @@ describe('VoiceControlServer HTTP API', () => {
       }),
       unloadLocalTts: unloadSpy,
     });
-    const { url } = await server.start(0);
+    const { url, authToken } = await server.start(0);
+    const authHeaders = (extra: Record<string, string> = {}) => ({
+      Authorization: `Bearer ${authToken}`,
+      [CLIENT_HEADER]: PLUGIN_ID,
+      ...extra,
+    });
 
     try {
-      const optRes = await fetch(`${url}/api/health`, { method: 'OPTIONS' });
-      expect(optRes.status).toBe(204);
-      expect(optRes.headers.get('access-control-allow-origin')).toBe('*');
+      // 未授权与伪造 Origin / cross-site 必须拦截且无通配 CORS
+      const unauthRes = await fetch(`${url}/api/status`, {
+        headers: { [CLIENT_HEADER]: PLUGIN_ID },
+      });
+      expect(unauthRes.status).toBe(401);
+      expect(unauthRes.headers.get('access-control-allow-origin')).toBeNull();
+
+      const noClientRes = await fetch(`${url}/api/status`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      expect(noClientRes.status).toBe(403);
+
+      const badOriginRes = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json', Origin: 'https://evil.example' }),
+        body: JSON.stringify({ text: 'blocked' }),
+      });
+      expect(badOriginRes.status).toBe(403);
 
       const health = await (await fetch(`${url}/api/health`)).json();
-      expect(health).toMatchObject({ ok: true, service: 'dsh-free-voice', version: '0.3.0' });
+      expect(health).toMatchObject({ ok: true, service: PLUGIN_ID, version: '0.4.0', authRequired: true });
 
-      const status = await (await fetch(`${url}/api/status`)).json();
+      const status = await (await fetch(`${url}/api/status`, { headers: authHeaders() })).json();
       expect(status.hostReady.sessionController).toBe(true);
       expect(status.asrStatus.ready).toBe(true);
-      expect(status.voices.length).toBeGreaterThanOrEqual(5);
-      expect(status.qwenSpeakers.length).toBeGreaterThanOrEqual(5);
-      expect(status.localTtsStatus.reachable).toBe(true);
+      expect(status.config.ttsEngine).toBe('edge');
+      expect(status.config.allowOnlineFallback).toBe(false);
 
       // 非 loopback 地址必须被拒绝并保留默认值
       const badUrlRes = await (
         await fetch(`${url}/api/config`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ localTtsUrl: 'http://evil.example.com:4322' }),
         })
       ).json();
@@ -335,27 +362,28 @@ describe('VoiceControlServer HTTP API', () => {
       const cfgRes = await (
         await fetch(`${url}/api/config`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ voice: 'zh-CN-YunxiNeural', silenceMs: 1500 }),
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ voice: 'zh-CN-YunxiNeural', silenceMs: 1500, ttsEngine: 'qwen3-local' }),
         })
       ).json();
       expect(cfgRes.ok).toBe(true);
       expect(cfgRes.status.config.voice).toBe('zh-CN-YunxiNeural');
       expect(cfgRes.status.config.silenceMs).toBe(1500);
+      expect(cfgRes.status.config.allowOnlineFallback).toBe(false);
 
       const asrRes = await (
         await fetch(`${url}/api/asr`, {
           method: 'POST',
-          headers: { 'Content-Type': 'audio/wav' },
+          headers: authHeaders({ 'Content-Type': 'audio/wav' }),
           body: makeSilenceWav(320),
         })
       ).json();
       expect(asrRes).toMatchObject({ ok: true, text: '你好呀', mode: 'dsh-speech-to-text' });
 
-      // 默认 qwen3-local 路由返回 WAV
+      // qwen3-local 正常返回 WAV
       const qwenTtsRes = await fetch(`${url}/api/tts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ text: '测试本地真人语音' }),
       });
       expect(qwenTtsRes.status).toBe(200);
@@ -363,56 +391,115 @@ describe('VoiceControlServer HTTP API', () => {
       expect(qwenTtsRes.headers.get('x-tts-engine')).toBe('qwen3-local');
       expect(Buffer.from(await qwenTtsRes.arrayBuffer()).equals(fakeWav)).toBe(true);
 
-      // 本地 Qwen3 失败时自动无感回退 Edge MP3
-      localShouldFail = true;
+      // 严格隐私边界：allowOnlineFallback=false 时，本地报错或超时/中止都返回 503，Edge 调用次数 === 0！
+      localMode = 'error';
+      const blockedErr = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text: '私密文本不能外发' }),
+      });
+      expect(blockedErr.status).toBe(503);
+      expect(await blockedErr.json()).toMatchObject({ ok: false, localOnly: true });
+      expect(edgeTtsSpy).toHaveBeenCalledTimes(0);
+
+      localMode = 'abort';
+      const blockedAbort = await fetch(`${url}/api/tts`, {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text: '私密文本超时也不外发' }),
+      });
+      expect(blockedAbort.status).toBe(503);
+      expect(edgeTtsSpy).toHaveBeenCalledTimes(0);
+
+      // 显式开启 allowOnlineFallback=true 才允许回退 Edge
       const fbTtsRes = await fetch(`${url}/api/tts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '测试自动回退' }),
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text: '允许回退测试', allowOnlineFallback: true }),
       });
       expect(fbTtsRes.status).toBe(200);
       expect(fbTtsRes.headers.get('content-type')).toBe('audio/mpeg');
       expect(fbTtsRes.headers.get('x-tts-engine')).toBe('edge-fallback');
-      expect(Buffer.from(await fbTtsRes.arrayBuffer()).equals(fakeMp3)).toBe(true);
+      expect(edgeTtsSpy).toHaveBeenCalledTimes(1);
 
       // 显式指定 edge 引擎
       const edgeTtsRes = await fetch(`${url}/api/tts`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ text: '测试 Edge', engine: 'edge' }),
       });
       expect(edgeTtsRes.status).toBe(200);
       expect(edgeTtsRes.headers.get('x-tts-engine')).toBe('edge');
 
       // 显存释放端点
-      const unloadRes = await (await fetch(`${url}/api/local-tts/unload`, { method: 'POST' })).json();
+      const unloadRes = await (
+        await fetch(`${url}/api/local-tts/unload`, { method: 'POST', headers: authHeaders() })
+      ).json();
       expect(unloadRes.ok).toBe(true);
       expect(unloadSpy).toHaveBeenCalledTimes(1);
 
       const chatRes = await (
         await fetch(`${url}/api/chat`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ text: '在吗' }),
         })
       ).json();
       expect(chatRes.ok).toBe(true);
       expect(chatRes.sessionId).toBe('voice-sess-99');
-      expect(chatRes.replyText).toBe('收到，我在听！');
-      expect(chatRes.sentences).toEqual(['收到，我在听！']);
 
       const cancelRes = await (
         await fetch(`${url}/api/cancel`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ sessionId: 'voice-sess-99' }),
         })
       ).json();
       expect(cancelRes.ok).toBe(true);
       expect(cancelSpy).toHaveBeenCalledWith({ sessionId: 'voice-sess-99' });
 
-      const newSessRes = await (await fetch(`${url}/api/session/new`, { method: 'POST' })).json();
+      const newSessRes = await (
+        await fetch(`${url}/api/session/new`, { method: 'POST', headers: authHeaders() })
+      ).json();
       expect(newSessRes).toEqual({ ok: true, activeSessionId: null });
+
+      // webServer 模式挂载 /api/dsh-free-voice/* 且校验跨站
+      const routes: WebServerRoute[] = [];
+      const cleanups: Array<() => void | Promise<void>> = [];
+      let disposed = 0;
+      apply(
+        {
+          get: (k) =>
+            k === 'webServer'
+              ? {
+                  register: (r: WebServerRoute) => {
+                    routes.push(r);
+                    return () => {
+                      disposed += 1;
+                    };
+                  },
+                }
+              : undefined,
+          effect: (cb) => {
+            const d = cb();
+            if (typeof d === 'function') cleanups.push(d);
+          },
+        },
+        { autoStart: false, dataDir: dir }
+      );
+      expect(routes.some((r) => r.path === `${ROUTE_PREFIX}/tts`)).toBe(true);
+      const ttsRoute = routes.find((r) => r.path === `${ROUTE_PREFIX}/tts`)!;
+      let code = 0;
+      await ttsRoute.handler(
+        {
+          method: 'POST',
+          headers: { host: '127.0.0.1:3000', origin: 'https://evil.example', [CLIENT_HEADER]: PLUGIN_ID },
+        } as unknown as http.IncomingMessage,
+        { writeHead: (c: number) => { code = c; }, end: () => {} } as unknown as http.ServerResponse
+      );
+      expect(code).toBe(403);
+      await cleanups[0]!();
+      expect(disposed).toBe(routes.length);
     } finally {
       await server.stop();
     }

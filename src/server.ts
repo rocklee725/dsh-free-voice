@@ -1,7 +1,11 @@
 /**
- * dsh-free-voice 本地 HTTP 控制服务（仅绑定 127.0.0.1:4321）
- * - 支持在本地 GPU Qwen3-TTS 1.7B 真人音色与微软 Edge 免费音色之间无缝切换
- * - 本地 GPU 服务不可用或报错时自动无感回退至 Edge，确保对话不中断
+ * dsh-free-voice HTTP 控制服务与同源 webServer 代理注册（零第三方依赖）
+ * - 默认 free 0-VRAM Edge 音色；当选择 qwen3-local 时，默认严格本地模式（allowOnlineFallback: false）
+ * - 本地失败/超时/中止且未显式允许在线回退时，返回 HTTP 503 { ok: false, localOnly: true }，绝不静默外发文本到在线 Edge
+ * - 优先挂载到宿主 webServer 同源路径 /api/dsh-free-voice/*（此时不监听旧端口 4321）
+ * - 严格校验 loopback Host、Origin 同源、拒绝 Sec-Fetch-Site: cross-site、移除通配 CORS
+ * - 业务接口强制校验 X-DSH-Plugin-Client: dsh-free-voice
+ * - 独立监听模式额外强制 Authorization: Bearer <token>
  */
 
 import * as crypto from 'node:crypto';
@@ -19,17 +23,86 @@ import { VoiceStore } from './store.js';
 import type { LocalTtsStatus, TtsEngine, VoiceStatusSnapshot } from './types.js';
 import { VoiceSessionController } from './voice-session.js';
 
-export const PLUGIN_VERSION = '0.3.0';
-
-const CORS_HEADERS: Record<string, string> = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-  'Access-Control-Expose-Headers': 'X-TTS-Engine',
-};
+export const PLUGIN_ID = 'dsh-free-voice';
+export const PLUGIN_VERSION = '0.4.0';
+export const ROUTE_PREFIX = '/api/dsh-free-voice';
+export const CLIENT_HEADER = 'x-dsh-plugin-client';
 
 const MAX_JSON_BYTES = 12 * 1024 * 1024;
 const MAX_WAV_BYTES = 10 * 1024 * 1024;
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+export interface WebServerRoute {
+  kind: 'exact';
+  path: string;
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> | void;
+}
+
+export interface WebServerLike {
+  register(route: WebServerRoute): (() => void) | void;
+}
+
+function getHeaderString(req: http.IncomingMessage, name: string): string {
+  const val = req.headers[name.toLowerCase()];
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val) && typeof val[0] === 'string') return val[0].trim();
+  return '';
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ba = Buffer.from(a, 'utf8');
+  const bb = Buffer.from(b, 'utf8');
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+export function validateIncomingRequest(
+  req: http.IncomingMessage,
+  opts: {
+    requireClientHeader: boolean;
+    bearerToken?: string;
+  }
+): { ok: true } | { ok: false; status: number; error: string } {
+  const host = getHeaderString(req, 'host');
+  if (!host || !LOOPBACK_HOST_RE.test(host)) {
+    return { ok: false, status: 403, error: 'Forbidden: 非本机 loopback Host' };
+  }
+
+  const secFetchSite = getHeaderString(req, 'sec-fetch-site').toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return { ok: false, status: 403, error: 'Forbidden: 拒绝跨站请求 (Sec-Fetch-Site: cross-site)' };
+  }
+
+  const origin = getHeaderString(req, 'origin');
+  if (origin) {
+    let originHost = '';
+    try {
+      originHost = new URL(origin).host;
+    } catch {
+      return { ok: false, status: 403, error: 'Forbidden: 非法的 Origin 请求头' };
+    }
+    if (originHost.toLowerCase() !== host.toLowerCase()) {
+      return { ok: false, status: 403, error: 'Forbidden: Origin 与 Host 不同源' };
+    }
+  }
+
+  if (opts.bearerToken) {
+    const auth = getHeaderString(req, 'authorization');
+    const expected = `Bearer ${opts.bearerToken}`;
+    if (!auth || !timingSafeEqualStr(auth, expected)) {
+      return { ok: false, status: 401, error: 'Unauthorized: 缺少或无效的 Bearer Token' };
+    }
+  }
+
+  if (opts.requireClientHeader) {
+    const clientId = getHeaderString(req, CLIENT_HEADER);
+    if (clientId !== PLUGIN_ID) {
+      return { ok: false, status: 403, error: `Forbidden: 缺少有效的 ${CLIENT_HEADER} 请求头` };
+    }
+  }
+
+  return { ok: true };
+}
 
 export type TtsSynthesizerFn = (opts: {
   text: string;
@@ -60,6 +133,7 @@ export interface VoiceControlServerDeps {
   synthesizeLocalTts?: LocalTtsSynthesizerFn;
   probeLocalTts?: LocalTtsProbeFn;
   unloadLocalTts?: LocalTtsUnloadFn;
+  authToken?: string;
 }
 
 export class VoiceControlServer {
@@ -70,6 +144,7 @@ export class VoiceControlServer {
   private readonly synthesizeLocalTts: LocalTtsSynthesizerFn;
   private readonly probeLocalTtsFn: LocalTtsProbeFn;
   private readonly unloadLocalTtsFn: LocalTtsUnloadFn;
+  private readonly authToken: string;
   private server?: http.Server;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private activePort = 4321;
@@ -83,6 +158,12 @@ export class VoiceControlServer {
     this.synthesizeLocalTts = deps.synthesizeLocalTts ?? synthesizeLocalQwenTts;
     this.probeLocalTtsFn = deps.probeLocalTts ?? probeLocalTts;
     this.unloadLocalTtsFn = deps.unloadLocalTts ?? unloadLocalTts;
+    const supplied = typeof deps.authToken === 'string' ? deps.authToken.trim() : '';
+    this.authToken = supplied || crypto.randomBytes(32).toString('hex');
+  }
+
+  getAuthToken(): string {
+    return this.authToken;
   }
 
   async getSnapshot(): Promise<VoiceStatusSnapshot> {
@@ -112,9 +193,10 @@ export class VoiceControlServer {
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
     const payload = JSON.stringify(body);
     res.writeHead(status, {
-      ...CORS_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(payload),
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
     });
     res.end(payload);
   }
@@ -153,293 +235,361 @@ export class VoiceControlServer {
     return parsed as Record<string, unknown>;
   }
 
-  private createHttpServer(): http.Server {
-    return http.createServer((req, res) => {
-      const method = req.method ?? 'GET';
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  private async dispatch(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    subPath: string,
+    mode: 'webserver' | 'standalone',
+    searchParams: URLSearchParams
+  ): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const isHealth = method === 'GET' && subPath === '/health';
+    const check = validateIncomingRequest(req, {
+      requireClientHeader: !isHealth,
+      bearerToken: mode === 'standalone' && !isHealth ? this.authToken : undefined,
+    });
+    if (!check.ok) {
+      this.sendJson(res, check.status, { ok: false, error: check.error });
+      return;
+    }
 
-      if (method === 'OPTIONS') {
-        res.writeHead(204, CORS_HEADERS);
-        res.end();
-        return;
-      }
+    if (isHealth) {
+      this.sendJson(res, 200, {
+        ok: true,
+        service: PLUGIN_ID,
+        version: PLUGIN_VERSION,
+        port: this.activePort,
+        mode,
+        authRequired: mode === 'standalone',
+      });
+      return;
+    }
 
-      if (method === 'GET' && url.pathname === '/api/health') {
-        this.sendJson(res, 200, {
-          ok: true,
-          service: 'dsh-free-voice',
-          version: PLUGIN_VERSION,
-          port: this.activePort,
+    if (method === 'GET' && subPath === '/status') {
+      try {
+        this.sendJson(res, 200, await this.getSnapshot());
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
         });
-        return;
       }
+      return;
+    }
 
-      if (method === 'GET' && url.pathname === '/api/status') {
-        this.getSnapshot()
-          .then((snap) => this.sendJson(res, 200, snap))
-          .catch((err) =>
-            this.sendJson(res, 500, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            })
-          );
-        return;
+    if (method === 'POST' && subPath === '/config') {
+      try {
+        const body = await this.readJsonBody(req);
+        this.store.updateConfig(body, ALLOWED_VOICE_IDS);
+        const status = await this.getSnapshot();
+        this.sendJson(res, 200, { ok: true, status });
+      } catch (err) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
+      return;
+    }
 
-      if (method === 'POST' && url.pathname === '/api/config') {
-        this.readJsonBody(req)
-          .then(async (body) => {
-            this.store.updateConfig(body, ALLOWED_VOICE_IDS);
-            const status = await this.getSnapshot();
-            this.sendJson(res, 200, { ok: true, status });
-          })
-          .catch((err) => {
-            this.sendJson(res, 400, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        return;
+    if (method === 'POST' && subPath === '/local-tts/unload') {
+      const cfg = this.store.getConfig();
+      try {
+        const result = await this.unloadLocalTtsFn(cfg.localTtsUrl);
+        const localTtsStatus = await this.probeLocalTtsFn(cfg.localTtsUrl);
+        this.sendJson(res, result.ok ? 200 : 502, { ...result, localTtsStatus });
+      } catch (err) {
+        this.sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
+      return;
+    }
 
-      if (method === 'POST' && url.pathname === '/api/local-tts/unload') {
-        const cfg = this.store.getConfig();
-        this.unloadLocalTtsFn(cfg.localTtsUrl)
-          .then(async (result) => {
-            const localTtsStatus = await this.probeLocalTtsFn(cfg.localTtsUrl);
-            this.sendJson(res, result.ok ? 200 : 502, {
-              ...result,
-              localTtsStatus,
-            });
-          })
-          .catch((err) => {
-            this.sendJson(res, 502, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        return;
+    if (method === 'POST' && subPath === '/session/new') {
+      this.session.resetSession();
+      this.sendJson(res, 200, { ok: true, activeSessionId: null });
+      return;
+    }
+
+    if (method === 'POST' && subPath === '/cancel') {
+      try {
+        const body = await this.readJsonBody(req);
+        const sessionId =
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : undefined;
+        await this.session.cancelActiveTurn(sessionId);
+        this.sendJson(res, 200, { ok: true });
+      } catch (err) {
+        this.sendJson(res, 400, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
+      return;
+    }
 
-      if (method === 'POST' && url.pathname === '/api/session/new') {
-        this.session.resetSession();
-        this.sendJson(res, 200, { ok: true, activeSessionId: null });
-        return;
-      }
-
-      if (method === 'POST' && url.pathname === '/api/cancel') {
-        this.readJsonBody(req)
-          .then(async (body) => {
-            const sessionId =
-              typeof body.sessionId === 'string' && body.sessionId.trim()
-                ? body.sessionId.trim()
-                : undefined;
-            await this.session.cancelActiveTurn(sessionId);
-            this.sendJson(res, 200, { ok: true });
-          })
-          .catch((err) => {
-            this.sendJson(res, 400, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        return;
-      }
-
-      if (method === 'POST' && url.pathname === '/api/asr') {
-        const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
-        const task = async () => {
-          let wavBuffer: Buffer;
-          let language = this.store.getConfig().language || 'auto';
-          if (contentType.includes('application/json')) {
-            const body = await this.readJsonBody(req);
-            const b64 = typeof body.wavBase64 === 'string' ? body.wavBase64.trim() : '';
-            if (!b64) {
-              this.sendJson(res, 400, { ok: false, error: '缺少 wavBase64 音频数据' });
-              return;
-            }
-            wavBuffer = Buffer.from(b64, 'base64');
-            if (typeof body.language === 'string' && body.language.trim()) {
-              language = body.language.trim();
-            }
-          } else {
-            wavBuffer = await this.readRawBody(req, MAX_WAV_BYTES);
-            const langParam = url.searchParams.get('language');
-            if (langParam && langParam.trim()) language = langParam.trim();
-          }
-
-          if (wavBuffer.length === 0) {
-            this.sendJson(res, 400, { ok: false, error: '音频数据为空' });
+    if (method === 'POST' && subPath === '/asr') {
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+      try {
+        let wavBuffer: Buffer;
+        let language = this.store.getConfig().language || 'auto';
+        if (contentType.includes('application/json')) {
+          const body = await this.readJsonBody(req);
+          const b64 = typeof body.wavBase64 === 'string' ? body.wavBase64.trim() : '';
+          if (!b64) {
+            this.sendJson(res, 400, { ok: false, error: '缺少 wavBase64 音频数据' });
             return;
           }
+          wavBuffer = Buffer.from(b64, 'base64');
+          if (typeof body.language === 'string' && body.language.trim()) {
+            language = body.language.trim();
+          }
+        } else {
+          wavBuffer = await this.readRawBody(req, MAX_WAV_BYTES);
+          const langParam = searchParams.get('language');
+          if (langParam && langParam.trim()) language = langParam.trim();
+        }
 
-          const result = await this.asr.transcribeWav(wavBuffer, language);
-          this.sendJson(res, 200, {
-            ok: true,
-            text: result.text,
-            mode: result.mode,
-            durationMs: result.durationMs,
-          });
-        };
+        if (wavBuffer.length === 0) {
+          this.sendJson(res, 400, { ok: false, error: '音频数据为空' });
+          return;
+        }
 
-        task().catch((err) => {
-          this.sendJson(res, 500, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          });
+        const result = await this.asr.transcribeWav(wavBuffer, language);
+        this.sendJson(res, 200, {
+          ok: true,
+          text: result.text,
+          mode: result.mode,
+          durationMs: result.durationMs,
         });
-        return;
+      } catch (err) {
+        this.sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
       }
+      return;
+    }
 
-      if (method === 'POST' && url.pathname === '/api/tts') {
-        this.readJsonBody(req)
-          .then(async (body) => {
-            const text = typeof body.text === 'string' ? body.text.trim() : '';
-            if (!text) {
-              this.sendJson(res, 400, { ok: false, error: '缺少合成文本 text' });
-              return;
-            }
-            const cfg = this.store.getConfig();
-            const requestedEngine = body.engine as TtsEngine | undefined;
-            const engine: TtsEngine =
-              requestedEngine === 'edge' || requestedEngine === 'qwen3-local'
-                ? requestedEngine
-                : cfg.ttsEngine;
-            const voice =
-              typeof body.voice === 'string' && body.voice.trim()
-                ? body.voice.trim()
-                : cfg.voice;
-            const rate =
-              typeof body.rate === 'string' && body.rate.trim() ? body.rate.trim() : cfg.rate;
-            const speaker =
-              typeof body.speaker === 'string' && body.speaker.trim()
-                ? body.speaker.trim()
-                : cfg.qwenSpeaker;
-            const instruct =
-              typeof body.instruct === 'string' ? body.instruct.trim() : cfg.qwenInstruct;
+    if (method === 'POST' && subPath === '/tts') {
+      try {
+        const body = await this.readJsonBody(req);
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          this.sendJson(res, 400, { ok: false, error: '缺少合成文本 text' });
+          return;
+        }
+        const cfg = this.store.getConfig();
+        const requestedEngine = body.engine as TtsEngine | undefined;
+        const engine: TtsEngine =
+          requestedEngine === 'edge' || requestedEngine === 'qwen3-local'
+            ? requestedEngine
+            : cfg.ttsEngine;
+        const allowOnlineFallback =
+          typeof body.allowOnlineFallback === 'boolean'
+            ? body.allowOnlineFallback
+            : cfg.allowOnlineFallback === true;
+        const voice =
+          typeof body.voice === 'string' && body.voice.trim() ? body.voice.trim() : cfg.voice;
+        const rate =
+          typeof body.rate === 'string' && body.rate.trim() ? body.rate.trim() : cfg.rate;
+        const speaker =
+          typeof body.speaker === 'string' && body.speaker.trim()
+            ? body.speaker.trim()
+            : cfg.qwenSpeaker;
+        const instruct =
+          typeof body.instruct === 'string' ? body.instruct.trim() : cfg.qwenInstruct;
 
-            if (engine === 'qwen3-local') {
-              try {
-                const localRes = await this.synthesizeLocalTts({
-                  baseUrl: cfg.localTtsUrl,
-                  text,
-                  speaker,
-                  instruct,
-                  language: 'Auto',
-                  timeoutMs: 60000,
-                });
-                res.writeHead(200, {
-                  ...CORS_HEADERS,
-                  'Content-Type': localRes.contentType || 'audio/wav',
-                  'Content-Length': localRes.audio.length,
-                  'X-TTS-Engine': 'qwen3-local',
-                  'Cache-Control': 'no-store',
-                });
-                res.end(localRes.audio);
-                return;
-              } catch {
-                // 本地 GPU 服务未启动或推理失败时自动回退 Edge，保证对话不哑火
-                const fallbackAudio = await this.synthesizeTts({
-                  text,
-                  voice,
-                  rate,
-                  timeoutMs: 15000,
-                });
-                res.writeHead(200, {
-                  ...CORS_HEADERS,
-                  'Content-Type': 'audio/mpeg',
-                  'Content-Length': fallbackAudio.length,
-                  'X-TTS-Engine': 'edge-fallback',
-                  'Cache-Control': 'no-store',
-                });
-                res.end(fallbackAudio);
-                return;
-              }
-            }
-
-            const audio = await this.synthesizeTts({ text, voice, rate, timeoutMs: 15000 });
-            res.writeHead(200, {
-              ...CORS_HEADERS,
-              'Content-Type': 'audio/mpeg',
-              'Content-Length': audio.length,
-              'X-TTS-Engine': 'edge',
-              'Cache-Control': 'no-store',
-            });
-            res.end(audio);
-          })
-          .catch((err) => {
-            this.sendJson(res, 502, {
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
-        return;
-      }
-
-      if (method === 'POST' && url.pathname === '/api/chat') {
-        this.readJsonBody(req)
-          .then(async (body) => {
-            const text = typeof body.text === 'string' ? body.text.trim() : '';
-            if (!text) {
-              this.sendJson(res, 400, { ok: false, error: '缺少对话内容 text' });
-              return;
-            }
-            const cfg = this.store.getConfig();
-            const sessionId =
-              typeof body.sessionId === 'string' && body.sessionId.trim()
-                ? body.sessionId.trim()
-                : undefined;
-            const workspaceId =
-              typeof body.workspaceId === 'string' && body.workspaceId.trim()
-                ? body.workspaceId.trim()
-                : cfg.workspaceId || undefined;
-            const asrMs = typeof body.asrMs === 'number' ? body.asrMs : undefined;
-
-            const turn = await this.session.runVoiceTurn({
+        if (engine === 'qwen3-local') {
+          try {
+            const localRes = await this.synthesizeLocalTts({
+              baseUrl: cfg.localTtsUrl,
               text,
-              sessionId,
-              workspaceId,
-              voicePromptStyle: cfg.voicePromptStyle,
+              speaker,
+              instruct,
+              language: 'Auto',
+              timeoutMs: 60000,
             });
+            res.writeHead(200, {
+              'Content-Type': localRes.contentType || 'audio/wav',
+              'Content-Length': localRes.audio.length,
+              'X-TTS-Engine': 'qwen3-local',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(localRes.audio);
+            return;
+          } catch (localErr) {
+            if (!allowOnlineFallback) {
+              // 严格隐私边界：未显式允许在线回退时，绝不把文本静默发给微软在线 Edge！
+              this.sendJson(res, 503, {
+                ok: false,
+                localOnly: true,
+                engine: 'qwen3-local',
+                error: `本地 TTS 不可用（已阻止自动转在线 Edge，保护隐私）：${
+                  localErr instanceof Error ? localErr.message : String(localErr)
+                }`,
+              });
+              return;
+            }
+            const fallbackAudio = await this.synthesizeTts({
+              text,
+              voice,
+              rate,
+              timeoutMs: 15000,
+            });
+            res.writeHead(200, {
+              'Content-Type': 'audio/mpeg',
+              'Content-Length': fallbackAudio.length,
+              'X-TTS-Engine': 'edge-fallback',
+              'Cache-Control': 'no-store',
+              'X-Content-Type-Options': 'nosniff',
+            });
+            res.end(fallbackAudio);
+            return;
+          }
+        }
 
-            this.store.addTurn({
-              id: crypto.randomUUID(),
-              timestamp: Date.now(),
-              userText: text,
-              replyText: turn.replyText,
-              sessionId: turn.sessionId,
-              status: turn.status,
-              asrMs,
-              llmMs: turn.llmMs,
-            });
+        const audio = await this.synthesizeTts({ text, voice, rate, timeoutMs: 15000 });
+        res.writeHead(200, {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': audio.length,
+          'X-TTS-Engine': 'edge',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(audio);
+      } catch (err) {
+        this.sendJson(res, 502, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
 
-            this.sendJson(res, 200, {
-              ok: true,
-              status: turn.status,
-              sessionId: turn.sessionId,
-              replyText: turn.replyText,
-              spokenText: turn.spokenText,
-              sentences: turn.sentences,
-              llmMs: turn.llmMs,
-            });
-          })
-          .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            this.store.addTurn({
-              id: crypto.randomUUID(),
-              timestamp: Date.now(),
-              userText: '',
-              replyText: '',
-              sessionId: this.session.getActiveSessionId() ?? '',
-              status: 'error',
-              error: message,
-            });
-            this.sendJson(res, 500, { ok: false, error: message });
-          });
+    if (method === 'POST' && subPath === '/chat') {
+      try {
+        const body = await this.readJsonBody(req);
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) {
+          this.sendJson(res, 400, { ok: false, error: '缺少对话内容 text' });
+          return;
+        }
+        const cfg = this.store.getConfig();
+        const sessionId =
+          typeof body.sessionId === 'string' && body.sessionId.trim()
+            ? body.sessionId.trim()
+            : undefined;
+        const workspaceId =
+          typeof body.workspaceId === 'string' && body.workspaceId.trim()
+            ? body.workspaceId.trim()
+            : cfg.workspaceId || undefined;
+        const asrMs = typeof body.asrMs === 'number' ? body.asrMs : undefined;
+
+        const turn = await this.session.runVoiceTurn({
+          text,
+          sessionId,
+          workspaceId,
+          voicePromptStyle: cfg.voicePromptStyle,
+        });
+
+        this.store.addTurn({
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          userText: text,
+          replyText: turn.replyText,
+          sessionId: turn.sessionId,
+          status: turn.status,
+          asrMs,
+          llmMs: turn.llmMs,
+        });
+
+        this.sendJson(res, 200, {
+          ok: true,
+          status: turn.status,
+          sessionId: turn.sessionId,
+          replyText: turn.replyText,
+          spokenText: turn.spokenText,
+          sentences: turn.sentences,
+          llmMs: turn.llmMs,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.store.addTurn({
+          id: crypto.randomUUID(),
+          timestamp: Date.now(),
+          userText: '',
+          replyText: '',
+          sessionId: this.session.getActiveSessionId() ?? '',
+          status: 'error',
+          error: message,
+        });
+        this.sendJson(res, 500, { ok: false, error: message });
+      }
+      return;
+    }
+
+    this.sendJson(res, 404, { ok: false, error: 'Not Found' });
+  }
+
+  registerOnWebServer(web: WebServerLike): () => void {
+    const subPaths = [
+      '/health',
+      '/status',
+      '/config',
+      '/local-tts/unload',
+      '/session/new',
+      '/cancel',
+      '/asr',
+      '/tts',
+      '/chat',
+    ];
+    const disposers: Array<() => void> = [];
+    for (const subPath of subPaths) {
+      const dispose = web.register({
+        kind: 'exact',
+        path: `${ROUTE_PREFIX}${subPath}`,
+        handler: (req, res) => {
+          const url = new URL(req.url ?? `${ROUTE_PREFIX}${subPath}`, 'http://127.0.0.1');
+          return this.dispatch(req, res, subPath, 'webserver', url.searchParams);
+        },
+      });
+      if (typeof dispose === 'function') disposers.push(dispose);
+    }
+    return () => {
+      while (disposers.length > 0) {
+        try {
+          disposers.pop()?.();
+        } catch {
+          // 忽略路由卸载异常
+        }
+      }
+    };
+  }
+
+  private createHttpServer(): http.Server {
+    return http.createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      let subPath = '';
+      if (url.pathname.startsWith(`${ROUTE_PREFIX}/`)) {
+        subPath = url.pathname.slice(ROUTE_PREFIX.length);
+      } else if (url.pathname.startsWith('/api/')) {
+        subPath = url.pathname.slice('/api'.length);
+      }
+      if (!subPath) {
+        this.sendJson(res, 404, { ok: false, error: 'Not Found' });
         return;
       }
-
-      this.sendJson(res, 404, { ok: false, error: 'Not Found' });
+      this.dispatch(req, res, subPath, 'standalone', url.searchParams).catch((err) => {
+        this.sendJson(res, 500, {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     });
   }
 
@@ -483,12 +633,16 @@ export class VoiceControlServer {
   async start(
     port = 4321,
     opts: { takeoverRetryMs?: number } = {}
-  ): Promise<{ url: string; port: number }> {
+  ): Promise<{ url: string; port: number; authToken: string }> {
     this.stopped = false;
     if (this.server) {
       const addr = this.server.address() as AddressInfo;
       this.activePort = addr.port;
-      return { url: `http://127.0.0.1:${addr.port}`, port: addr.port };
+      return {
+        url: `http://127.0.0.1:${addr.port}`,
+        port: addr.port,
+        authToken: this.authToken,
+      };
     }
 
     const server = this.createHttpServer();
@@ -502,7 +656,7 @@ export class VoiceControlServer {
       if (code === 'EADDRINUSE' && port !== 0) {
         this.activePort = port;
         this.scheduleTakeoverRetry(port, opts.takeoverRetryMs ?? 5000);
-        return { url: `http://127.0.0.1:${port}`, port };
+        return { url: `http://127.0.0.1:${port}`, port, authToken: this.authToken };
       }
       throw err;
     }
@@ -511,7 +665,11 @@ export class VoiceControlServer {
     this.server = server;
     const addr = server.address() as AddressInfo;
     this.activePort = addr.port;
-    return { url: `http://127.0.0.1:${addr.port}`, port: addr.port };
+    return {
+      url: `http://127.0.0.1:${addr.port}`,
+      port: addr.port,
+      authToken: this.authToken,
+    };
   }
 
   async stop(): Promise<void> {

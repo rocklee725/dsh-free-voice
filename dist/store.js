@@ -7,7 +7,8 @@ import * as path from 'node:path';
 import { ALLOWED_QWEN_SPEAKERS, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, normalizeLocalTtsUrl, } from './local-tts.js';
 export const DEFAULT_VOICE_ID = 'zh-CN-XiaoxiaoNeural';
 export const DEFAULT_CONFIG = {
-    ttsEngine: 'qwen3-local',
+    ttsEngine: 'edge',
+    allowOnlineFallback: false,
     localTtsUrl: DEFAULT_LOCAL_TTS_URL,
     qwenSpeaker: DEFAULT_QWEN_SPEAKER,
     qwenInstruct: DEFAULT_QWEN_INSTRUCT,
@@ -44,6 +45,9 @@ export function sanitizeConfigPatch(current, patch, allowedVoices) {
     const next = { ...current };
     if (typeof patch.ttsEngine === 'string' && ALLOWED_ENGINES.has(patch.ttsEngine)) {
         next.ttsEngine = patch.ttsEngine;
+    }
+    if (typeof patch.allowOnlineFallback === 'boolean') {
+        next.allowOnlineFallback = patch.allowOnlineFallback;
     }
     if (patch.localTtsUrl !== undefined) {
         next.localTtsUrl = normalizeLocalTtsUrl(patch.localTtsUrl, next.localTtsUrl);

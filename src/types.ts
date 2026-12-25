@@ -22,6 +22,7 @@ export interface LocalTtsStatus {
 
 export interface VoiceConfig {
   ttsEngine: TtsEngine;
+  allowOnlineFallback: boolean;
   localTtsUrl: string;
   qwenSpeaker: string;
   qwenInstruct: string;

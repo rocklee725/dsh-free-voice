@@ -25,8 +25,18 @@ window.__ModuleLoader__.load({
     var useRef = React.useRef;
     var useCallback = React.useCallback;
 
-    var API_BASE = "http://127.0.0.1:4321";
+    var PLUGIN_ID = "dsh-free-voice";
+    var API_BASE = "/api/dsh-free-voice";
+    var CLIENT_HEADER = "X-DSH-Plugin-Client";
     var STYLE_ID = "dsh-free-voice-styles";
+
+    function apiFetch(path, init) {
+      var opts = init ? Object.assign({}, init) : {};
+      var headers = Object.assign({}, opts.headers || {});
+      headers[CLIENT_HEADER] = PLUGIN_ID;
+      opts.headers = headers;
+      return fetch(API_BASE + path, opts);
+    }
     var TARGET_SAMPLE_RATE = 16000;
     var PRE_ROLL_MAX_FRAMES = 4; // ~340ms @ 4096/48kHz
     var SPEECH_START_FRAMES = 2; // ~170ms
@@ -442,15 +452,16 @@ window.__ModuleLoader__.load({
       var payload =
         typeof opts === "string"
           ? { text: sentence, voice: opts }
-          : {
+            : {
               text: sentence,
               engine: opts && opts.ttsEngine,
+              allowOnlineFallback: Boolean(opts && opts.allowOnlineFallback),
               voice: opts && opts.voice,
               rate: opts && opts.rate,
               speaker: opts && opts.qwenSpeaker,
               instruct: opts && opts.qwenInstruct,
             };
-      return fetch(API_BASE + "/api/tts", {
+      return apiFetch("/tts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -510,7 +521,8 @@ window.__ModuleLoader__.load({
         transcript: "",
         speakingText: "",
         error: "",
-        ttsEngine: "qwen3-local",
+        ttsEngine: "edge",
+        allowOnlineFallback: false,
         qwenSpeaker: "Serena",
         qwenSpeakers: FALLBACK_QWEN_SPEAKERS,
         voice: "zh-CN-XiaoxiaoNeural",
@@ -518,7 +530,8 @@ window.__ModuleLoader__.load({
         capturing: false,
       };
       this.config = {
-        ttsEngine: "qwen3-local",
+        ttsEngine: "edge",
+        allowOnlineFallback: false,
         qwenSpeaker: "Serena",
         qwenInstruct: "用自然放松、像真人在面对面聊天的温和语气说，语速适中",
         voice: "zh-CN-XiaoxiaoNeural",
@@ -792,8 +805,8 @@ window.__ModuleLoader__.load({
       this.patch({ phase: "recognizing", error: "" });
 
       try {
-        var res = await fetch(
-          API_BASE + "/api/asr?language=" + encodeURIComponent(this.config.language || "auto"),
+        var res = await apiFetch(
+          "/asr?language=" + encodeURIComponent(this.config.language || "auto"),
           {
             method: "POST",
             headers: { "Content-Type": "audio/wav" },
@@ -839,7 +852,7 @@ window.__ModuleLoader__.load({
       if (this.config.ttsEngine === "qwen3-local") {
         this.config.qwenSpeaker = voiceId;
         this.patch({ qwenSpeaker: voiceId });
-        fetch(API_BASE + "/api/config", {
+        apiFetch("/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ qwenSpeaker: voiceId }),
@@ -848,7 +861,7 @@ window.__ModuleLoader__.load({
       }
       this.config.voice = voiceId;
       this.patch({ voice: voiceId });
-      fetch(API_BASE + "/api/config", {
+      apiFetch("/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ voice: voiceId }),
@@ -858,7 +871,7 @@ window.__ModuleLoader__.load({
     InlineVoiceController.prototype.changeEngine = function (engine) {
       this.config.ttsEngine = engine;
       this.patch({ ttsEngine: engine });
-      fetch(API_BASE + "/api/config", {
+      apiFetch("/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ttsEngine: engine }),
@@ -876,10 +889,10 @@ window.__ModuleLoader__.load({
 
       var snap;
       try {
-        var r = await fetch(API_BASE + "/api/status");
+        var r = await apiFetch("/status");
         snap = await r.json();
       } catch (err) {
-        this.patch({ error: "无法连接本地自由语音服务（127.0.0.1:4321）" });
+        this.patch({ error: "无法连接同源自由语音接口（/api/dsh-free-voice）" });
         return;
       }
 
@@ -889,7 +902,8 @@ window.__ModuleLoader__.load({
       this.patch({
         voices: snap && snap.voices && snap.voices.length ? snap.voices : FALLBACK_VOICES,
         qwenSpeakers: snap && snap.qwenSpeakers && snap.qwenSpeakers.length ? snap.qwenSpeakers : FALLBACK_QWEN_SPEAKERS,
-        ttsEngine: this.config.ttsEngine || "qwen3-local",
+        ttsEngine: this.config.ttsEngine || "edge",
+        allowOnlineFallback: this.config.allowOnlineFallback === true,
         qwenSpeaker: this.config.qwenSpeaker || "Serena",
         voice: this.config.voice || "zh-CN-XiaoxiaoNeural",
       });
@@ -1096,7 +1110,8 @@ window.__ModuleLoader__.load({
             transcript: "",
             speakingText: "",
             error: "",
-            ttsEngine: "qwen3-local",
+            ttsEngine: "edge",
+            allowOnlineFallback: false,
             qwenSpeaker: "Serena",
             qwenSpeakers: FALLBACK_QWEN_SPEAKERS,
             voice: "zh-CN-XiaoxiaoNeural",
@@ -1280,7 +1295,7 @@ window.__ModuleLoader__.load({
                 {
                   className: "dfv-dock-select",
                   title: "切换语音引擎",
-                  value: s.ttsEngine || "qwen3-local",
+                  value: s.ttsEngine || "edge",
                   onChange: function (e) {
                     if (view && view.controller) view.controller.changeEngine(e.target.value);
                   },
@@ -1423,7 +1438,8 @@ window.__ModuleLoader__.load({
       var phaseRef = useRef("idle");
       var mutedRef = useRef(false);
       var configRef = useRef({
-        ttsEngine: "qwen3-local",
+        ttsEngine: "edge",
+        allowOnlineFallback: false,
         localTtsUrl: "http://127.0.0.1:4322",
         qwenSpeaker: "Serena",
         qwenInstruct: "用自然放松、像真人在面对面聊天的温和语气说，语速适中",
@@ -1471,7 +1487,7 @@ window.__ModuleLoader__.load({
       }, []);
 
       var fetchStatus = useCallback(function () {
-        return fetch(API_BASE + "/api/status")
+        return apiFetch("/status")
           .then(function (res) {
             return res.json();
           })
@@ -1482,7 +1498,7 @@ window.__ModuleLoader__.load({
             return data;
           })
           .catch(function (err) {
-            setNotice({ kind: "bad", text: "无法连接本地自由语音服务（127.0.0.1:4321）：" + (err.message || err) });
+            setNotice({ kind: "bad", text: "无法连接同源自由语音接口（/api/dsh-free-voice）：" + (err.message || err) });
             return null;
           });
       }, []);
@@ -1493,7 +1509,7 @@ window.__ModuleLoader__.load({
 
       var updateConfig = useCallback(function (patch) {
         configRef.current = Object.assign({}, configRef.current, patch);
-        return fetch(API_BASE + "/api/config", {
+        return apiFetch("/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(patch),
@@ -1550,7 +1566,7 @@ window.__ModuleLoader__.load({
             } catch (e) {}
             chatAbortRef.current = null;
           }
-          fetch(API_BASE + "/api/cancel", {
+          apiFetch("/cancel", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ sessionId: sessionIdRef.current || undefined }),
@@ -1688,7 +1704,7 @@ window.__ModuleLoader__.load({
           chatAbortRef.current = abortCtrl;
 
           try {
-            var res = await fetch(API_BASE + "/api/chat", {
+            var res = await apiFetch("/chat", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -1767,8 +1783,8 @@ window.__ModuleLoader__.load({
         var myToken = turnTokenRef.current;
 
         try {
-          var res = await fetch(
-            API_BASE + "/api/asr?language=" + encodeURIComponent(configRef.current.language || "auto"),
+          var res = await apiFetch(
+            "/asr?language=" + encodeURIComponent(configRef.current.language || "auto"),
             {
               method: "POST",
               headers: { "Content-Type": "audio/wav" },
@@ -1984,7 +2000,7 @@ window.__ModuleLoader__.load({
         sessionIdRef.current = null;
         setMessages([]);
         setNotice({ kind: "ok", text: "已开启全新的语音对话会话" });
-        fetch(API_BASE + "/api/session/new", { method: "POST" }).catch(function () {});
+        apiFetch("/session/new", { method: "POST" }).catch(function () {});
       }, [interruptCurrentTurn]);
 
       var handleAudition = useCallback(async () => {
@@ -2028,7 +2044,7 @@ window.__ModuleLoader__.load({
       var handleUnloadLocalTts = useCallback(async () => {
         setUnloading(true);
         try {
-          var res = await fetch(API_BASE + "/api/local-tts/unload", { method: "POST" });
+          var res = await apiFetch("/local-tts/unload", { method: "POST" });
           var data = await res.json();
           if (data && data.ok) {
             setNotice({ kind: "ok", text: "已释放本地 GPU Qwen3-TTS 显存（下次说话自动重新加载）。" });
@@ -2062,7 +2078,7 @@ window.__ModuleLoader__.load({
         (status && status.localTtsStatus) || { reachable: false, loaded: false, detail: "检测中..." };
       var workspaces = (status && status.workspaces) || [];
       var cfg = (status && status.config) || configRef.current;
-      var isQwen = cfg.ttsEngine !== "edge";
+      var isQwen = cfg.ttsEngine === "qwen3-local";
       var asrStatus = (status && status.asrStatus) || { ready: false, mode: "unavailable", detail: "检测中..." };
       var hostReady = (status && status.hostReady) || { sessionController: false, workspaceRegistry: false };
       var orbScale = phase === "listening" ? 1 + level * 0.16 : phase === "speaking" ? 1.08 : 1;
@@ -2264,13 +2280,13 @@ window.__ModuleLoader__.load({
                     "select",
                     {
                       className: "dfv-select",
-                      value: cfg.ttsEngine || "qwen3-local",
+                      value: cfg.ttsEngine || "edge",
                       onChange: function (e) {
                         updateConfig({ ttsEngine: e.target.value });
                       },
                     },
-                    h("option", { value: "qwen3-local" }, "本地 5090 · Qwen3-TTS 1.7B 真人音色（推荐）"),
-                    h("option", { value: "edge" }, "微软 Edge 免费神经音色（0 显存）")
+                    h("option", { value: "edge" }, "微软 Edge 免费神经音色（0 显存，推荐）"),
+                    h("option", { value: "qwen3-local" }, "本地 5090 · Qwen3-TTS 1.7B 真人音色（需自建后端）")
                   ),
                   localTtsStatus.loaded
                     ? h(
@@ -2445,6 +2461,24 @@ window.__ModuleLoader__.load({
                     return h("option", { key: w.id, value: w.id }, w.title);
                   })
                 )
+              ),
+
+              h(
+                "label",
+                { className: "dfv-toggle" },
+                h(
+                  "span",
+                  { className: "dfv-toggle-text" },
+                  h("span", { className: "dfv-toggle-title" }, "本地失败时允许回退在线 Edge"),
+                  h("span", { className: "dfv-toggle-desc" }, "默认关闭：使用本地 TTS 时绝不把文本静默发往外部云端")
+                ),
+                h("input", {
+                  type: "checkbox",
+                  checked: cfg.allowOnlineFallback === true,
+                  onChange: function (e) {
+                    updateConfig({ allowOnlineFallback: e.target.checked });
+                  },
+                })
               ),
 
               h(

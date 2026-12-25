@@ -26,7 +26,16 @@ import {
   synthesizeLocalQwenTts,
   unloadLocalTts,
 } from './local-tts.js';
-import { PLUGIN_VERSION, VoiceControlServer } from './server.js';
+import {
+  CLIENT_HEADER,
+  PLUGIN_ID,
+  PLUGIN_VERSION,
+  ROUTE_PREFIX,
+  VoiceControlServer,
+  validateIncomingRequest,
+  type WebServerLike,
+  type WebServerRoute,
+} from './server.js';
 import {
   DEFAULT_CONFIG,
   DEFAULT_VOICE_ID,
@@ -52,12 +61,13 @@ import type {
 } from './types.js';
 import { extractAssistantText, VoiceSessionController } from './voice-session.js';
 
-export const name = 'dsh-free-voice';
+export const name = PLUGIN_ID;
 
 export interface FreeVoicePluginConfig {
   autoStart?: boolean;
   port?: number;
   dataDir?: string;
+  authToken?: string;
 }
 
 export interface CordisLikeContext {
@@ -91,11 +101,26 @@ function bindOptional<T>(
   }
 }
 
+function getWebServer(ctx: CordisLikeContext): WebServerLike | undefined {
+  const candidate = (typeof ctx.get === 'function' ? ctx.get('webServer') : ctx.webServer) as
+    | Partial<WebServerLike>
+    | undefined;
+  if (candidate && typeof candidate.register === 'function') {
+    return candidate as WebServerLike;
+  }
+  return undefined;
+}
+
 export function apply(ctx: CordisLikeContext, config: FreeVoicePluginConfig = {}): void {
   const store = new VoiceStore(config.dataDir, ALLOWED_VOICE_IDS);
   const asr = new LocalAsrEngine();
   const session = new VoiceSessionController();
-  const server = new VoiceControlServer({ store, asr, session });
+  const server = new VoiceControlServer({
+    store,
+    asr,
+    session,
+    authToken: config.authToken,
+  });
 
   bindOptional<SessionControllerLike>(ctx, 'sessionController', (ctrl) => {
     session.setSessionController(ctrl);
@@ -113,7 +138,12 @@ export function apply(ctx: CordisLikeContext, config: FreeVoicePluginConfig = {}
   });
 
   ctx.effect(() => {
-    if (config.autoStart !== false) {
+    let webDispose: (() => void) | undefined;
+    const webServer = getWebServer(ctx);
+    if (webServer) {
+      // 宿主同源代理已就绪：绝不绑定旧独立端口 4321
+      webDispose = server.registerOnWebServer(webServer);
+    } else if (config.autoStart !== false) {
       server.start(config.port ?? 4321).catch((err) => {
         console.warn(
           '[dsh-free-voice] 本地语音服务启动失败:',
@@ -122,6 +152,13 @@ export function apply(ctx: CordisLikeContext, config: FreeVoicePluginConfig = {}
       });
     }
     return async () => {
+      if (webDispose) {
+        try {
+          webDispose();
+        } catch {
+          // 忽略路由卸载异常
+        }
+      }
       await session.cancelActiveTurn();
       await server.stop();
     };
@@ -131,14 +168,17 @@ export function apply(ctx: CordisLikeContext, config: FreeVoicePluginConfig = {}
 export {
   ALLOWED_QWEN_SPEAKERS,
   ALLOWED_VOICE_IDS,
+  CLIENT_HEADER,
   DEFAULT_CONFIG,
   DEFAULT_LOCAL_TTS_URL,
   DEFAULT_QWEN_INSTRUCT,
   DEFAULT_QWEN_SPEAKER,
   DEFAULT_VOICE_ID,
   LocalAsrEngine,
+  PLUGIN_ID,
   PLUGIN_VERSION,
   QWEN_SPEAKER_PRESETS,
+  ROUTE_PREFIX,
   VOICE_PRESETS,
   VoiceControlServer,
   VoiceSessionController,
@@ -158,6 +198,7 @@ export {
   synthesizeEdgeTts,
   synthesizeLocalQwenTts,
   unloadLocalTts,
+  validateIncomingRequest,
   type AsrMode,
   type AsrStatus,
   type LocalTtsStatus,
@@ -169,6 +210,8 @@ export {
   type VoiceStatusSnapshot,
   type VoiceTurnRecord,
   type VoiceTurnStatus,
+  type WebServerLike,
+  type WebServerRoute,
   type WorkspaceOption,
   type WorkspaceRegistryLike,
 };

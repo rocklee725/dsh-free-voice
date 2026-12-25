@@ -7,7 +7,7 @@
 import { LocalAsrEngine, parseWavPcm16, stripSenseVoiceTags } from './asr.js';
 import { ALLOWED_VOICE_IDS, cleanForSpeech, generateSecMsGecV2, splitSpokenSentences, synthesizeEdgeTts, VOICE_PRESETS } from './edge-tts.js';
 import { ALLOWED_QWEN_SPEAKERS, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, isAllowedLoopbackUrl, normalizeLocalTtsUrl, probeLocalTts, QWEN_SPEAKER_PRESETS, synthesizeLocalQwenTts, unloadLocalTts } from './local-tts.js';
-import { PLUGIN_VERSION, VoiceControlServer } from './server.js';
+import { CLIENT_HEADER, PLUGIN_ID, PLUGIN_VERSION, ROUTE_PREFIX, VoiceControlServer, validateIncomingRequest, type WebServerLike, type WebServerRoute } from './server.js';
 import { DEFAULT_CONFIG, DEFAULT_VOICE_ID, normalizeRate, resolveDataDir, sanitizeConfigPatch, VoiceStore } from './store.js';
 import type { AsrMode, AsrStatus, LocalTtsStatus, SessionControllerLike, SpeechToTextLike, TtsEngine, VoiceConfig, VoiceOption, VoiceStatusSnapshot, VoiceTurnRecord, VoiceTurnStatus, WorkspaceOption, WorkspaceRegistryLike } from './types.js';
 import { extractAssistantText, VoiceSessionController } from './voice-session.js';
@@ -16,6 +16,7 @@ export interface FreeVoicePluginConfig {
     autoStart?: boolean;
     port?: number;
     dataDir?: string;
+    authToken?: string;
 }
 export interface CordisLikeContext {
     get?(key: string): unknown;
@@ -24,5 +25,5 @@ export interface CordisLikeContext {
     [key: string]: unknown;
 }
 export declare function apply(ctx: CordisLikeContext, config?: FreeVoicePluginConfig): void;
-export { ALLOWED_QWEN_SPEAKERS, ALLOWED_VOICE_IDS, DEFAULT_CONFIG, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, DEFAULT_VOICE_ID, LocalAsrEngine, PLUGIN_VERSION, QWEN_SPEAKER_PRESETS, VOICE_PRESETS, VoiceControlServer, VoiceSessionController, VoiceStore, cleanForSpeech, extractAssistantText, generateSecMsGecV2, isAllowedLoopbackUrl, normalizeLocalTtsUrl, normalizeRate, parseWavPcm16, probeLocalTts, resolveDataDir, sanitizeConfigPatch, splitSpokenSentences, stripSenseVoiceTags, synthesizeEdgeTts, synthesizeLocalQwenTts, unloadLocalTts, type AsrMode, type AsrStatus, type LocalTtsStatus, type SessionControllerLike, type SpeechToTextLike, type TtsEngine, type VoiceConfig, type VoiceOption, type VoiceStatusSnapshot, type VoiceTurnRecord, type VoiceTurnStatus, type WorkspaceOption, type WorkspaceRegistryLike, };
+export { ALLOWED_QWEN_SPEAKERS, ALLOWED_VOICE_IDS, CLIENT_HEADER, DEFAULT_CONFIG, DEFAULT_LOCAL_TTS_URL, DEFAULT_QWEN_INSTRUCT, DEFAULT_QWEN_SPEAKER, DEFAULT_VOICE_ID, LocalAsrEngine, PLUGIN_ID, PLUGIN_VERSION, QWEN_SPEAKER_PRESETS, ROUTE_PREFIX, VOICE_PRESETS, VoiceControlServer, VoiceSessionController, VoiceStore, cleanForSpeech, extractAssistantText, generateSecMsGecV2, isAllowedLoopbackUrl, normalizeLocalTtsUrl, normalizeRate, parseWavPcm16, probeLocalTts, resolveDataDir, sanitizeConfigPatch, splitSpokenSentences, stripSenseVoiceTags, synthesizeEdgeTts, synthesizeLocalQwenTts, unloadLocalTts, validateIncomingRequest, type AsrMode, type AsrStatus, type LocalTtsStatus, type SessionControllerLike, type SpeechToTextLike, type TtsEngine, type VoiceConfig, type VoiceOption, type VoiceStatusSnapshot, type VoiceTurnRecord, type VoiceTurnStatus, type WebServerLike, type WebServerRoute, type WorkspaceOption, type WorkspaceRegistryLike, };
 //# sourceMappingURL=index.d.ts.map
