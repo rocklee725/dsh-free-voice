@@ -14,6 +14,7 @@ import { extractAssistantText, VoiceSessionController } from './voice-session.js
 export declare const name = "dsh-free-voice";
 export interface FreeVoicePluginConfig {
     autoStart?: boolean;
+    standalone?: boolean;
     port?: number;
     dataDir?: string;
     authToken?: string;

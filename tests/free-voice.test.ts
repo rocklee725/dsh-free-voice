@@ -500,6 +500,46 @@ describe('VoiceControlServer HTTP API', () => {
       expect(code).toBe(403);
       await cleanups[0]!();
       expect(disposed).toBe(routes.length);
+
+      // 延迟 ctx.inject(['webServer']) 挂载且不绑定旧端口
+      const delayedRoutes: WebServerRoute[] = [];
+      let delayedDisposed = 0;
+      const delayedCleanups: Array<() => void | Promise<void>> = [];
+      apply(
+        {
+          get: () => undefined,
+          inject: (deps, cb) => {
+            if (deps[0] === 'webServer') {
+              return cb({
+                get: (k) =>
+                  k === 'webServer'
+                    ? {
+                        register: (r: WebServerRoute) => {
+                          delayedRoutes.push(r);
+                          return () => {
+                            delayedDisposed += 1;
+                          };
+                        },
+                      }
+                    : undefined,
+                effect: (fn) => {
+                  const d = fn();
+                  if (typeof d === 'function') delayedCleanups.push(d);
+                },
+              });
+            }
+            return () => {};
+          },
+          effect: (cb) => {
+            const d = cb();
+            if (typeof d === 'function') delayedCleanups.push(d);
+          },
+        },
+        { autoStart: true, port: 43219, dataDir: dir }
+      );
+      expect(delayedRoutes.some((r) => r.path === `${ROUTE_PREFIX}/tts`)).toBe(true);
+      for (const fn of delayedCleanups) await fn();
+      expect(delayedDisposed).toBe(delayedRoutes.length);
     } finally {
       await server.stop();
     }
